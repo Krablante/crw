@@ -1,5 +1,19 @@
 use_default_settings: true
 
+# Keep a working general-web source explicitly enabled: upstream defaults can
+# disable an engine independently of whether its current adapter works.
+engines:
+  - name: google
+    disabled: false
+  # Icon catalog matches can outrank photographs for ordinary image searches.
+  # Keep them available through the explicit icons category instead.
+  - name: devicons
+    categories: [icons]
+  - name: lucide
+    categories: [icons]
+  - name: artic
+    categories: [art]
+
 general:
   instance_name: "crw-search"
   privacypolicy_url: false

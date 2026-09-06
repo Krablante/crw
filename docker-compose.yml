@@ -66,6 +66,7 @@ services:
 
   # Meta-search backend for `/v1/search`. Pinned to a dated tag (never `:latest`)
   # so upgrades are deliberate.
+  # Update, rollback, and real-query checks: config/searxng/README.md.
   #
   # AGPL / SearXNG attribution: SearXNG is a separate AGPL-3.0 work
   # (https://github.com/searxng/searxng). We ship the upstream image unmodified
@@ -86,7 +87,7 @@ services:
   # /v1/search. To debug directly, add `ports: ["127.0.0.1:8888:8080"]` in
   # docker-compose.override.yml.
   searxng:
-    image: searxng/searxng:2026.5.9-0cba32c15
+    image: searxng/searxng:2026.9.5-c7f3080aa@sha256:55e1fa15a63ff04e79e213e6aa2837549877b0c6d60757cdb633ae9111cb5fea
     restart: unless-stopped
     # Hardening: SearXNG handles arbitrary user queries and proxies third-party
     # engines, so it has the largest abuse surface in this stack. We strip
