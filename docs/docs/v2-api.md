@@ -82,7 +82,7 @@ Scrape one URL synchronously. Returns immediately with a `V2Document`.
 | `proxyList` | `string[]` | `[]` | BYOP proxy URLs (rotated per `proxyRotation`) |
 | `proxyRotation` | `"round_robin" \| "random"` | — | Rotation strategy for `proxyList` |
 | `timeout` | `number` | server default | Request deadline in milliseconds |
-| `renderer` | `"auto" \| "lightpanda" \| "chrome" \| "chrome_proxy" \| "playwright"` | — | Pin a renderer tier |
+| `renderer` | `"auto" \| "lightpanda" \| "chrome" \| "chrome_proxy"` | — | Pin a renderer tier. Self-hosted instances may also configure `"playwright"`; the managed cloud does not run it |
 | `renderJs` | `boolean` | — | `true` forces JS rendering, `false` keeps the request HTTP-only, omitted uses auto-detection. Same semantics as on `/v1/scrape`, see [JS Rendering](js-rendering.md) |
 | `parsers` | `ParserSpec[]` | — | Document parser directives (e.g. `["pdf"]`) |
 | `llmApiKey` | `string` | — | Per-request LLM API key (required for `summary` / `json` if no server key) |
@@ -274,13 +274,18 @@ List the IDs of all currently in-progress crawl jobs on this engine instance.
 
 ## `GET /firecrawl/v2/crawl/{id}/errors`
 
-Return per-URL errors accumulated during a crawl.
+Return the job-level failure, if any, followed by one entry per URL the job
+could not turn into a document. Job-level entries carry the job id; per-URL
+entries carry the job id with the document's position appended (stable across
+polls) and the `url`. Crawl entries appear once the crawl has finished; batch
+entries appear as each URL settles.
 
 ```json
 {
   "success": true,
   "errors": [
-    { "id": "550e8400-...", "error": "fetch timeout for https://example.com/slow-page" }
+    { "id": "550e8400-...", "error": "Server is overloaded, try again later" },
+    { "id": "550e8400-...-3", "url": "https://example.com/slow-page", "error": "Target unreachable: Could not reach https://example.com/slow-page" }
   ],
   "robotsBlocked": []
 }
@@ -644,7 +649,7 @@ Every v2 scrape and batch/crawl document follows this shape. Fields are omitted 
 | Field | v1 | v2 |
 |---|---|---|
 | `metadata.proxyUsed` | not present | `"basic"` or `"stealth"` |
-| `metadata.cacheState` | not present | always `"miss"` (no cache yet) |
+| `metadata.cacheState` | `cached` (omitted when false) | `"hit"` or `"miss"` |
 | `metadata.concurrencyLimited` | not present | always `false` |
 | `metadata.creditsUsed` | not present | integer (≥ 1) |
 | `metadata.scrapeId` | not present | per-document UUID |
@@ -659,7 +664,9 @@ Every v2 scrape and batch/crawl document follows this shape. Fields are omitted 
 
 ### `cacheState`
 
-Always `"miss"` in the current engine. The field exists for Firecrawl SDK compatibility.
+`"hit"` when the page was replayed from the fetch cache, `"miss"` when it was
+fetched. `maxAge` and `storeInCache` are honoured on this surface: see
+[Caching](scraping.md#caching) for what is cached and what never is.
 
 ---
 

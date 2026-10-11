@@ -66,7 +66,7 @@ photographs in `sources: ["images"]`. They remain accessible with
 The Art Institute catalog is similarly available through `categories: ["art"]`
 instead of competing with general image results on partial keyword matches.
 
-The September 2026 image updates those adapters without adding a service, browser
+The pinned image updates those adapters without adding a service, browser
 pool, persistent cache, or client configuration. CAPTCHA-free operation is not an
 upstream guarantee; repeat real-query checks after an adapter update or a renewed
 failure report.

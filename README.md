@@ -14,7 +14,7 @@
 </p>
 
 <p align="center">
-  <a href="https://fastcrw.com/register"><strong>Get 1000 free credits →</strong></a> ·
+  <a href="https://fastcrw.com/register?ref=gh-hero"><strong>Get 1000 free credits →</strong></a> ·
   <a href="#one-command-install"><strong>Install</strong></a> ·
   <a href="https://docs.fastcrw.com"><strong>Docs</strong></a>
 </p>
@@ -27,9 +27,9 @@
   <a href="https://crates.io/crates/crw-server"><img src="https://img.shields.io/crates/v/crw-server.svg" alt="crates.io"></a>
   <a href="https://pypi.org/project/crw/"><img src="https://img.shields.io/pypi/v/crw.svg?label=pypi" alt="PyPI"></a>
   <a href="https://www.npmjs.com/package/crw-mcp"><img src="https://img.shields.io/npm/v/crw-mcp.svg?label=npm%20mcp" alt="npm crw-mcp"></a>
-  <a href="https://github.com/us/crw/actions/workflows/ci.yml"><img src="https://github.com/us/crw/actions/workflows/ci.yml/badge.svg?branch=main&event=push" alt="CI"></a>
+  <a href="https://github.com/fastcrw/crw/actions/workflows/ci.yml"><img src="https://github.com/fastcrw/crw/actions/workflows/ci.yml/badge.svg?branch=main&event=push" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-blue.svg" alt="License"></a>
-  <a href="https://github.com/us/crw/stargazers"><img src="https://img.shields.io/github/stars/us/crw?style=social" alt="GitHub Stars"></a>
+  <a href="https://github.com/fastcrw/crw/stargazers"><img src="https://img.shields.io/github/stars/fastcrw/crw?style=social" alt="GitHub Stars"></a>
 </p>
 
 ## One-command install
@@ -38,18 +38,29 @@
 curl -fsSL https://fastcrw.com/install | sh
 ```
 
-Then point it at the Cloud:
+Runs local and free, no account needed. To use the Cloud, paste your key into
+the same command and it installs the binary, connects the key, and registers the
+MCP server with the AI coding tools you already have:
 
 ```bash
-crw setup
+curl -fsSL https://fastcrw.com/install | CRW_API_KEY=crw_live_... sh
 ```
+
+```bash
+crw search "rust tutorials"
+```
+
+Claude Code, Cursor, Codex, Gemini CLI, OpenCode and Windsurf are picked up
+automatically when they are already set up; nothing else is touched, and your
+key stays in `~/.config/crw/config.toml` rather than being copied into each
+tool. Add `CRW_NO_AGENTS=1` to skip that step, or run `crw setup` on its own to
+choose interactively.
 
 **1000 free credits, no credit card.** Managed proxies, JS rendering and search,
 with nothing to run or keep up to date.
-[Get my free key →](https://fastcrw.com/register)
+[Get my free key →](https://fastcrw.com/register?ref=gh-quickstart)
 
-The same command configures a fully local install if you would rather run it
-yourself. macOS and Linux, Intel and ARM.
+macOS and Linux, Intel and ARM.
 [More install options →](https://docs.fastcrw.com/installation/)
 
 ## What it does
@@ -78,6 +89,18 @@ Crawl4AI and Firecrawl, matched the fastest median latency, and idled at
 
 <p align="center"><sub><a href="BENCHMARKS.md">Methodology, full numbers, and how to reproduce it</a></sub></p>
 
+On a different benchmark entirely, answer accuracy rather than scrape recall,
+fastCRW answers **90.0%** of the 600 AA-Omniscience questions correctly. Every
+product listed on the Artificial Analysis Search Index sits below it.
+
+<p align="center">
+  <a href="https://fastcrw.com/benchmarks/aa-omniscience">
+    <img src=".github/benchmarks/bench-omniscience.svg" alt="AA-Omniscience answer accuracy. fastCRW 90.0 percent, ahead of every product on the Artificial Analysis Search Index: Firecrawl 73, Exa 70, You.com 69, Parallel 68, Tavily 64, and 38 with no search at all." width="100%">
+  </a>
+</p>
+
+<p align="center"><sub><a href="https://fastcrw.com/benchmarks/aa-omniscience">The full 14-product comparison, the control run, and how to reproduce it</a></sub></p>
+
 ## Choose how you use it
 
 ### CLI
@@ -89,7 +112,7 @@ crw search "rust async runtime"    # search, after `crw setup`
 
 ### Python SDK
 
-Using Cloud? [Get an API key](https://fastcrw.com/register), then export it once:
+Using Cloud? [Get an API key](https://fastcrw.com/register?ref=gh-sdk), then export it once:
 
 ```bash
 export CRW_API_KEY="crw_live_..."
@@ -144,7 +167,7 @@ also do this step, so either path is enough.
 | | Managed API | Local / self-hosted |
 |---|---|---|
 | Best for | Zero infrastructure and managed scaling | Data control, private networks, or custom infrastructure |
-| Start | [Create an API key](https://fastcrw.com/register), then `crw setup` | Install and run `crw <URL>` |
+| Start | [Create an API key](https://fastcrw.com/register?ref=gh-table), then `crw setup` | Install and run `crw <URL>` |
 | Operations | Managed proxies, billing, and hosted capabilities | You choose renderers, search, auth, proxies, and capacity |
 
 Capabilities and response shapes can differ by deployment:
@@ -157,7 +180,7 @@ Capabilities and response shapes can differ by deployment:
 - [Quickstart](https://docs.fastcrw.com/quick-start/)
 - [API reference](https://docs.fastcrw.com/#rest-api)
 - [Benchmarks](BENCHMARKS.md)
-- [Firecrawl migration](COMPATIBILITY-firecrawl.md)
+- [Firecrawl migration](https://docs.fastcrw.com/migrate-from-firecrawl/)
 - [Self-hosting](https://docs.fastcrw.com/self-hosting/)
 
 ## Contributing
@@ -165,12 +188,33 @@ Capabilities and response shapes can differ by deployment:
 The workspace requires Rust 1.85 or newer:
 
 ```bash
-git clone https://github.com/us/crw
+git clone https://github.com/fastcrw/crw
 cd crw
 make check-fast
 ```
 
 [Read the contributor guide →](CONTRIBUTING.md)
+
+### Contributors
+
+crw is better because of these people. Thank you, all of you:
+
+<!-- contributors:start -->
+<p align="center">
+  <a href="https://github.com/us" title="us"><img src="https://github.com/us.png?size=96" width="48" height="48" alt="us"/></a>
+  <a href="https://github.com/behramcelen" title="behramcelen"><img src="https://github.com/behramcelen.png?size=96" width="48" height="48" alt="behramcelen"/></a>
+  <a href="https://github.com/paoloantinori" title="paoloantinori"><img src="https://github.com/paoloantinori.png?size=96" width="48" height="48" alt="paoloantinori"/></a>
+  <a href="https://github.com/rqi14" title="rqi14"><img src="https://github.com/rqi14.png?size=96" width="48" height="48" alt="rqi14"/></a>
+  <a href="https://github.com/santhreal" title="santhreal"><img src="https://github.com/santhreal.png?size=96" width="48" height="48" alt="santhreal"/></a>
+  <a href="https://github.com/AsheTheWings" title="AsheTheWings"><img src="https://github.com/AsheTheWings.png?size=96" width="48" height="48" alt="AsheTheWings"/></a>
+  <a href="https://github.com/gjija" title="gjija"><img src="https://github.com/gjija.png?size=96" width="48" height="48" alt="gjija"/></a>
+  <a href="https://github.com/adambenhassen" title="adambenhassen"><img src="https://github.com/adambenhassen.png?size=96" width="48" height="48" alt="adambenhassen"/></a>
+  <a href="https://github.com/atirna" title="atirna"><img src="https://github.com/atirna.png?size=96" width="48" height="48" alt="atirna"/></a>
+  <a href="https://github.com/cdebled" title="cdebled"><img src="https://github.com/cdebled.png?size=96" width="48" height="48" alt="cdebled"/></a>
+  <a href="https://github.com/VIVAAN-DHAWAN" title="VIVAAN-DHAWAN"><img src="https://github.com/VIVAAN-DHAWAN.png?size=96" width="48" height="48" alt="VIVAAN-DHAWAN"/></a>
+  <a href="https://github.com/mj520" title="mj520"><img src="https://github.com/mj520.png?size=96" width="48" height="48" alt="mj520"/></a>
+</p>
+<!-- contributors:end -->
 
 Engine and MCP server: [AGPL-3.0](LICENSE). Python and TypeScript SDKs: MIT.
 Embedding license: hello@fastcrw.com.
@@ -184,21 +228,5 @@ Embedding license: hello@fastcrw.com.
    <img alt="Star History Chart" src="https://api.star-history.com/chart?repos=us/crw&type=date&legend=top-left&sealed_token=Pe6pRWL7lqTM-St9eo-Cmpk5kYNyuyun0krw9eVZQFIrm3g_R2h46IW6wfNalPXquMsWSNCgKqiar1YVo9MGy2IZmN5Lz6rjZcjBCw6bCcRHORKORFRi9A" />
  </picture>
 </a>
-
-<details>
-<summary>Contributors</summary>
-
-<!-- contributors:start -->
-<p align="center">
-  <a href="https://github.com/us" title="us"><img src="https://github.com/us.png?size=96" width="48" height="48" alt="us"/></a>
-  <a href="https://github.com/santhreal" title="santhreal"><img src="https://github.com/santhreal.png?size=96" width="48" height="48" alt="santhreal"/></a>
-  <a href="https://github.com/AsheTheWings" title="AsheTheWings"><img src="https://github.com/AsheTheWings.png?size=96" width="48" height="48" alt="AsheTheWings"/></a>
-  <a href="https://github.com/adambenhassen" title="adambenhassen"><img src="https://github.com/adambenhassen.png?size=96" width="48" height="48" alt="adambenhassen"/></a>
-  <a href="https://github.com/paoloantinori" title="paoloantinori"><img src="https://github.com/paoloantinori.png?size=96" width="48" height="48" alt="paoloantinori"/></a>
-  <a href="https://github.com/mj520" title="mj520"><img src="https://github.com/mj520.png?size=96" width="48" height="48" alt="mj520"/></a>
-</p>
-<!-- contributors:end -->
-
-</details>
 
 <sub>Please respect website policies. Crawl and map follow `robots.txt` by default.</sub>

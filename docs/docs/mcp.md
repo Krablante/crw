@@ -10,8 +10,16 @@ CRW includes a built-in MCP (Model Context Protocol) server that gives any MCP-c
 
 | Mode | When | Tools | Description |
 |------|------|-------|-------------|
-| **Embedded** (default) | No `--api-url` / `CRW_API_URL` set | scrape, crawl, check_crawl_status, map, extract, check_extract_status, cancel_extract, parse_file + **search** (when a search backend is configured) | Self-contained. No server needed. The scraping engine runs inside the MCP process. `crw_search` is advertised only when a search backend is configured (e.g. the Docker compose sidecar). |
-| **Proxy / Server** | `--api-url` / `CRW_API_URL` set | scrape, crawl, check_crawl_status, map, extract, check_extract_status, cancel_extract, parse_file, search | Forwards tool calls to a remote CRW server — the [fastcrw.com](https://fastcrw.com) cloud **or your own self-hosted server**. `crw_search` is always advertised in proxy mode; it works whenever the server has a search backend configured (the Docker stack enables it by default). |
+| **Embedded** (default) | `CRW_LOCAL` truthy, or no API URL resolved | scrape, crawl, check_crawl_status, map, extract, check_extract_status, cancel_extract, parse_file + **search** (when a search backend is configured) | Self-contained. No server needed. The scraping engine runs inside the MCP process. `crw_search` is advertised only when a search backend is configured (e.g. the Docker compose sidecar). |
+| **Proxy / Server** | `CRW_LOCAL` unset or falsy, and an API URL resolved | scrape, crawl, check_crawl_status, map, extract, check_extract_status, cancel_extract, parse_file, search | Forwards tool calls to a remote CRW server: the [fastcrw.com](https://fastcrw.com) cloud **or your own self-hosted server**. `crw_search` is always advertised in proxy mode; it works whenever the server has a search backend configured (the Docker stack enables it by default). |
+
+An API URL resolves from `--api-url`, `CRW_API_URL`, `CRW_CLIENT__API_URL`, or
+`client.api_url` in `~/.config/crw/config.toml`, which is where `crw setup`
+writes it. A truthy `CRW_LOCAL` overrides all four and pins embedded mode, so a
+run you asked to keep local is never billed or sent to a remote server. Truthy
+means anything except `0`, `false`, `no` or empty, matching the SDKs. This
+applies to the MCP entry point; other subcommands such as `crw search` still
+read `client.api_url` on their own.
 
 ## Where to use what
 
@@ -47,7 +55,7 @@ pip install crw
 cargo install crw-mcp
 
 # Docker:
-docker run -i ghcr.io/us/crw crw-mcp
+docker run -i ghcr.io/fastcrw/crw crw-mcp
 ```
 
 Add to your MCP client:
@@ -63,6 +71,11 @@ codex mcp add crw -- npx crw-mcp
 That's it. The agent starts `crw-mcp`, which contains the full scraping engine. When the agent disconnects, the process dies.
 
 If you want host-by-host config files instead of one-liners, jump to [MCP Client Setup](#mcp-clients).
+
+:::note
+500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-mcp-inline" target="_blank" rel="noopener">Get your API key</a>
+:::
 
 ### With CDP rendering (LightPanda/Chrome)
 
@@ -125,7 +138,8 @@ claude mcp add --transport http crw http://localhost:3000/mcp
 
 | Flag | Env Var | Description |
 |------|---------|-------------|
-| `--api-url` | `CRW_API_URL` | Remote server URL (enables proxy mode) |
+| `--api-url` | `CRW_API_URL` | Remote server URL (enables proxy mode, unless `CRW_LOCAL` is truthy) |
+| n/a | `CRW_LOCAL` | Truthy pins embedded mode and ignores any configured API URL |
 | `--api-key` | `CRW_API_KEY` | Bearer token for remote server auth |
 | `--config` | `CRW_CONFIG` | Config file path (embedded mode only) |
 | `--hide-credits` | `CRW_MCP__HIDE_CREDITS` | Strip `creditCost`/`creditsUsed` from tool responses |
@@ -169,7 +183,7 @@ This yields a ~4.2 MB binary (vs ~17 MB for the default embedded build) because 
 | `crw_search` | Search the web → titles, URLs, descriptions | `POST /v1/search` | Always in proxy mode; embedded only when a search backend is configured |
 | `crw_parse_file` | Parse a local PDF (base64) → markdown | `POST /firecrawl/v2/parse` (multipart) | All modes |
 
-> **Output bounding:** Tool results are bounded by default to keep agent context small. Content fields (markdown/html/etc.) are truncated to ~15 000 chars — including page content inlined into `crw_search` results via `scrapeOptions` — and `crw_map` returns at most 100 URLs. Truncated responses include `truncated: true` and `totalDiscovered` markers. Pass `maxLength: 0` (scrape / check_status / parse_file) or `limit: 0` (map) to opt out. `crw_search` does not *advertise* `maxLength`, so an agent will not discover it, but bounding is applied per-tool from the call's own arguments — a hand-written client may still pass `maxLength: 0` on a search to opt out, or a smaller value to tighten it.
+> **Output bounding:** Tool results are bounded by default to keep agent context small. Content fields (markdown/html/etc.) are truncated to ~15 000 chars — including page content inlined into `crw_search` results via `scrapeOptions` — and `crw_map` returns at most 100 URLs plus at most 100 sitemaps, bounded independently. Truncated responses include `truncated: true`, plus `totalDiscovered` when the link list was cut and `totalSitemaps` when the sitemap list was. Pass `maxLength: 0` (scrape / check_status / parse_file) or `limit: 0` (map) to opt out. `crw_search` does not *advertise* `maxLength`, so an agent will not discover it, but bounding is applied per-tool from the call's own arguments — a hand-written client may still pass `maxLength: 0` on a search to opt out, or a smaller value to tighten it.
 
 ## Browser Automation (`crw-browse`)
 
@@ -190,7 +204,7 @@ cargo install crw-browse
 crw-browse
 
 # Or grab a prebuilt binary from the v0.4.0 GitHub release
-# https://github.com/us/crw/releases/tag/v0.4.0
+# https://github.com/fastcrw/crw/releases/tag/v0.4.0
 ```
 
 Wire it into your client the same way you do `crw-mcp` — it uses stdio transport and is a self-hosted binary (no cloud account required).
@@ -232,6 +246,7 @@ For cloud mode and file-based configs, continue in [MCP Client Setup](#mcp-clien
 | `waitFor` | integer | no | ms to wait after page load |
 | `renderer` | string | no | Renderer to use (e.g. `"lightpanda"`) |
 | `maxLength` | integer | no | Max chars for content fields; `0` = unlimited (default: ~15 000) |
+| `maxAge` | integer | no | Max age of a cached copy of the fetch, in ms (default 3600000 = 1h; `0` = always fetch; cap 24h). Proxy mode only |
 
 ### crw_crawl
 

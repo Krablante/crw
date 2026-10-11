@@ -17,6 +17,7 @@ import type {
   ExtractStatus,
   Json,
   MapOptions,
+  MapResult,
   ParseFileOptions,
   ParseResult,
   ScrapeOptions,
@@ -32,7 +33,7 @@ import type {
 // talks to the managed cloud. Mirrors the Python SDK + CLI onboarding.
 export const CLOUD_API_URL = "https://api.fastcrw.com";
 export const DASHBOARD_URL = "https://fastcrw.com/dashboard";
-export const DOCS_URL = "https://us.github.io/crw";
+export const DOCS_URL = "https://docs.fastcrw.com";
 
 const SIGNUP_NUDGE =
   `No CRW API key found. CRW uses the managed cloud (${CLOUD_API_URL}) by default.\n` +
@@ -52,6 +53,43 @@ function httpOnlyHint(name: string, reason: string): string {
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+/**
+ * Pick `crw_map`'s payload out of whichever shape the local `crw-mcp` returned.
+ * It answers flat (`{success, links, sitemaps}`) when it runs embedded and with
+ * the REST envelope (`{success, data: {…}}`) when it proxies. It proxies
+ * whenever `CRW_API_URL` is set, which the subprocess inherits from us even
+ * though CRW_LOCAL mode never reads that variable itself. Without this, `links`
+ * came back empty in that state.
+ *
+ * Probe `data.links` rather than a bare `data`, so a flat response that grows
+ * some unrelated top-level `data` later cannot make us unwrap into it. Same
+ * discriminator the engine's own MCP bounds use.
+ */
+function mapPayload(result: Json): Json {
+  const envelope = result.data as Json | null | undefined;
+  return envelope && typeof envelope === "object" && "links" in envelope ? envelope : result;
+}
+
+/**
+ * Next page request, rebuilt from OUR base path + the cursor's skip/limit. The
+ * server's `next` is an absolute URL from its own public origin/prefix; reusing
+ * it verbatim double-prefixes when apiUrl carries a path (`.../api`) and trusts a
+ * host that may not match apiUrl. We only borrow the cursor position.
+ */
+function pageCursorPath(basePath: string, nextUrl: string): string {
+  let search = "";
+  try {
+    search = new URL(nextUrl, "http://placeholder.invalid").search;
+  } catch {
+    return basePath;
+  }
+  const q = new URLSearchParams(search);
+  const params = ["skip", "limit"]
+    .filter((k) => q.get(k) !== null)
+    .map((k) => `${k}=${q.get(k)}`);
+  return params.length ? `${basePath}?${params.join("&")}` : basePath;
+}
 
 export class CrwClient {
   private apiUrl: string | null;
@@ -112,15 +150,29 @@ export class CrwClient {
     return this.pollLocalCrawl(jobId, pollInterval, timeout);
   }
 
-  async map(url: string, opts: MapOptions = {}): Promise<string[]> {
+  async map(url: string, opts: MapOptions = {}): Promise<MapResult> {
     const { maxDepth = 2, useSitemap = true, ...rest } = opts;
     const args: Json = { url, maxDepth, useSitemap, ...rest };
-    if (this.apiUrl) {
-      const data = await this.httpPost("/v1/map", args);
-      return (data.links as string[]) ?? [];
-    }
-    const result = await this.localTransport().toolCall("crw_map", args);
-    return (result.links as string[]) ?? [];
+    const data = this.apiUrl
+      ? await this.httpPost("/v1/map", args)
+      : mapPayload(await this.localTransport().toolCall("crw_map", args));
+    // Guard the shapes, as search() does before its own attach: a self-hosted
+    // server or gateway answering `{"links": "none"}` would otherwise make
+    // Object.defineProperty throw, or smuggle a non-array out typed as string[].
+    const links = (Array.isArray(data.links) ? (data.links as string[]) : []) as MapResult;
+    // `sitemaps` rides BESIDE `links` in the engine's response and the old
+    // unwrap dropped it: a caller could not see which sitemaps a site exposes
+    // even though they paid for the discovery. Attach it the way search()
+    // attaches its answer siblings: non-enumerably, so `links.sitemaps` works
+    // while `for…of`, spread and JSON.stringify keep seeing exactly the array
+    // they saw before.
+    Object.defineProperty(links, "sitemaps", {
+      value: Array.isArray(data.sitemaps) ? (data.sitemaps as string[]) : [],
+      enumerable: false,
+      configurable: true,
+      writable: true,
+    });
+    return links;
   }
 
   /**
@@ -318,13 +370,38 @@ export class CrwClient {
     const jobId = start.id as string | undefined;
     if (!jobId) throw new CrwError(`Batch scrape did not return job ID: ${JSON.stringify(start)}`);
     const deadline = Date.now() + timeout * 1000;
+    const statusPath = `/v2/batch/scrape/${jobId}`;
+
+    // Poll the first page until the job reaches a terminal state.
+    let status: Json;
     for (;;) {
       if (Date.now() > deadline) throw new CrwTimeoutError(`Batch scrape ${jobId} timed out after ${timeout}s`);
-      const status = await this.httpRequest("GET", `/v2/batch/scrape/${jobId}`, undefined, { raw: true, checkSuccess: false });
-      if (status.status === "completed") return (status.data as BatchResult) ?? [];
+      status = await this.httpRequest("GET", statusPath, undefined, { raw: true, checkSuccess: false });
+      if (status.status === "completed") break;
       if (status.status === "failed") throw new CrwError(`Batch scrape failed: ${status.error ?? "unknown"}`);
+      // A cancelled job never completes; stop instead of spinning until timeout.
+      if (status.status === "cancelled") throw new CrwError(`Batch scrape ${jobId} was cancelled`);
       await sleep(pollInterval * 1000);
     }
+
+    // Page through the full result set. The batch status returns at most ~100
+    // documents per page and sets `next` to the cursor for the next page (null on
+    // the last). Returning only page 1 silently truncated batches over one page.
+    const docs: BatchResult = [...((status.data as BatchResult) ?? [])];
+    let nextUrl = status.next as string | undefined;
+    // Seed with page 1's path: a `next` that rebuilds to it (skip=0, or no cursor
+    // at all) is a repeat, not a new page — stop rather than re-append.
+    const seen = new Set<string>([statusPath]);
+    while (nextUrl) {
+      const pagePath = pageCursorPath(statusPath, nextUrl);
+      if (seen.has(pagePath)) break; // repeating/empty cursor; nothing new
+      if (Date.now() > deadline) throw new CrwTimeoutError(`Batch scrape ${jobId} timed out after ${timeout}s`);
+      seen.add(pagePath);
+      const page = await this.httpRequest("GET", pagePath, undefined, { raw: true, checkSuccess: false });
+      docs.push(...((page.data as BatchResult) ?? []));
+      nextUrl = page.next as string | undefined;
+    }
+    return docs;
   }
 
   /** Feature-detect the engine (HTTP mode only). */
@@ -365,6 +442,7 @@ export class CrwClient {
       const result = await this.localTransport().toolCall("crw_check_crawl_status", { id: jobId });
       if (result.status === "completed") return (result.data as CrawlResult) ?? [];
       if (result.status === "failed") throw new CrwError(`Crawl failed: ${result.error ?? "unknown"}`);
+      if (result.status === "cancelled") throw new CrwError(`Crawl ${jobId} was cancelled`);
       await sleep(pollInterval * 1000);
     }
   }
@@ -439,6 +517,7 @@ export class CrwClient {
       const status = await this.httpRequest("GET", `/v1/crawl/${jobId}`, undefined, { raw: true });
       if (status.status === "completed") return (status.data as CrawlResult) ?? [];
       if (status.status === "failed") throw new CrwError(`Crawl failed: ${status.error ?? "unknown"}`);
+      if (status.status === "cancelled") throw new CrwError(`Crawl ${jobId} was cancelled`);
       await sleep(pollInterval * 1000);
     }
   }

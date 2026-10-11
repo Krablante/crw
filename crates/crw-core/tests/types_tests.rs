@@ -86,6 +86,7 @@ fn page_metadata_skip_serializing_none() {
         og_image: None,
         canonical_url: None,
         source_url: "https://example.com".into(),
+        final_url: None,
         language: None,
         status_code: 200,
         rendered_with: None,
@@ -124,6 +125,7 @@ fn page_metadata_extra_flattens_and_roundtrips() {
         og_image: None,
         canonical_url: None,
         source_url: "https://example.com".into(),
+        final_url: None,
         language: None,
         status_code: 200,
         rendered_with: None,
@@ -209,6 +211,7 @@ fn scrape_data_skip_serializing_none() {
             og_image: None,
             canonical_url: None,
             source_url: "https://example.com".into(),
+            final_url: None,
             language: None,
             status_code: 200,
             rendered_with: None,
@@ -223,6 +226,7 @@ fn scrape_data_skip_serializing_none() {
         screenshot: None,
         block: None,
         truncated: false,
+        cached: false,
     };
 
     let json = serde_json::to_value(&data).unwrap();
@@ -329,6 +333,7 @@ fn scrape_data_serializes_debug_extraction_as_camel_case() {
             og_image: None,
             canonical_url: None,
             source_url: "https://example.com".into(),
+            final_url: None,
             language: None,
             status_code: 200,
             rendered_with: None,
@@ -343,6 +348,7 @@ fn scrape_data_serializes_debug_extraction_as_camel_case() {
         screenshot: None,
         block: None,
         truncated: false,
+        cached: false,
     };
     let v = serde_json::to_value(&data).unwrap();
     assert!(v.get("debugExtraction").is_none(), "absent when None");

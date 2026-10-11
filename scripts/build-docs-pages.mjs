@@ -31,6 +31,9 @@ const slugMeta = config.sidebar.flatMap((section) =>
   section.children.map((child) => ({
     slug: child.slug,
     title: child.title,
+    // Optional: a decision-intent title for search-result/OG tags, distinct
+    // from the short sidebar label (`title`). Falls back to `title` below.
+    seoTitle: child.seoTitle,
     sectionTitle: section.title,
   }))
 );
@@ -165,6 +168,13 @@ function buildPage(slug, title, description, content) {
     /<meta name="twitter:description" content="[^"]*">/,
     `<meta name="twitter:description" content="${escHtml(description)}">`
   );
+
+  // ── Signup CTA attribution ──
+  // The template's two /register CTAs are tagged for the docs home page; every
+  // generated page rewrites them to its own slug. Referers from docs arrive
+  // truncated to the origin (strict-origin-when-cross-origin), so without this
+  // all 58 pages collapse into one row and we cannot tell which doc converts.
+  page = page.split("ref=docs-home-").join(`ref=docs-${slug}-`);
 
   // ── Article: inject pre-rendered content ──
   page = page.replace(
@@ -309,7 +319,7 @@ function renderMarkdown(md) {
 let generated = 0;
 const errors = [];
 
-for (const { slug, title } of slugMeta) {
+for (const { slug, title, seoTitle } of slugMeta) {
   const mdPath = path.join(CONTENT_DIR, `${slug}.md`);
 
   if (!existsSync(mdPath)) {
@@ -327,7 +337,7 @@ for (const { slug, title } of slugMeta) {
   // Add per-heading id anchors, then rewrite #slug → /slug cross-references
   const content = rewriteInternalLinks(addHeadingIds(rawHtml));
 
-  const pageHtml = buildPage(slug, title, description, content);
+  const pageHtml = buildPage(slug, seoTitle || title, description, content);
 
   // Write to docs/{slug}/index.html
   const outDir = path.join(DOCS_DIR, slug);

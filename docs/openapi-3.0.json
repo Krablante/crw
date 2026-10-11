@@ -3,13 +3,13 @@
   "info": {
     "title": "CRW REST API",
     "version": "0.23.0",
-    "description": "Firecrawl-compatible web scraping, crawling, mapping, search, and extraction API. Hosted at https://api.fastcrw.com; self-host with `docker run -p 3000:3000 ghcr.io/us/crw:latest`.",
+    "description": "Firecrawl-compatible web scraping, crawling, mapping, search, and extraction API. Hosted at https://api.fastcrw.com; self-host with `docker run -p 3000:3000 ghcr.io/fastcrw/crw:latest`.",
     "license": {
       "name": "AGPL-3.0",
       "url": "https://opensource.org/licenses/AGPL-3.0"
     },
     "contact": {
-      "url": "https://github.com/us/crw"
+      "url": "https://github.com/fastcrw/crw"
     }
   },
   "servers": [
@@ -705,22 +705,22 @@
           },
           "answer": {
             "type": "string",
-            "description": "Hosted API only — synthesized answer over the top results, present when `answer: true` was set. A self-hosted engine returns this inside `data`."
+            "description": "Hosted API only \u2014 synthesized answer over the top results, present when `answer: true` was set. A self-hosted engine returns this inside `data`."
           },
           "citations": {
             "type": "array",
-            "description": "Hosted API only — sources for `answer`, in citation order. A self-hosted engine returns this inside `data`.",
+            "description": "Hosted API only \u2014 sources for `answer`, in citation order. A self-hosted engine returns this inside `data`.",
             "items": {
               "type": "object"
             }
           },
           "llmUsage": {
             "type": "object",
-            "description": "Hosted API only — token usage for the answer synthesis. A self-hosted engine returns this inside `data`."
+            "description": "Hosted API only \u2014 token usage for the answer synthesis. A self-hosted engine returns this inside `data`."
           },
           "warnings": {
             "type": "array",
-            "description": "Hosted API only — soft-failure notices (e.g. an answer leg that was rate-limited). A self-hosted engine returns this inside `data`.",
+            "description": "Hosted API only \u2014 soft-failure notices (e.g. an answer leg that was rate-limited). A self-hosted engine returns this inside `data`.",
             "items": {
               "type": "string"
             }
@@ -937,6 +937,18 @@
             "type": "boolean",
             "default": false,
             "description": "Capture the whole page rather than the viewport, for `formats: [\"screenshot\"]`."
+          },
+          "maxAge": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "default": 3600000,
+            "description": "How old a cached copy of this fetch may be, in milliseconds. 0 always fetches. Clamped to a 24 hour ceiling. Extraction options (formats, schema, selectors) are not part of the cache key, so a second pass over the same page reuses the fetch."
+          },
+          "storeInCache": {
+            "type": "boolean",
+            "default": true,
+            "description": "Set false to read the cache without writing to it."
           }
         }
       },
@@ -1083,6 +1095,14 @@
               },
               "strippedTrackingCount": {
                 "type": "integer"
+              },
+              "sitemaps": {
+                "description": "Sitemap documents discovered and parsed while mapping the site (e.g. /sitemap.xml, /sitemap_index.xml). Not included in links, because a sitemap file is not a page.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uri"
+                }
               }
             }
           }

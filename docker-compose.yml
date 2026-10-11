@@ -1,6 +1,10 @@
 services:
   crw:
-    build: .
+    build:
+      context: .
+      args:
+        CARGO_PKGS: "-p crw-server --features cdp,impersonated"
+        CARGO_BUILD_JOBS: "${CRW_BUILD_JOBS:-6}"
     ports:
       # Override the host bind address / port via `.env` (CRW_BIND_ADDRESS,
       # CRW_HOST_PORT) for boxes already using 3000, or to stop publishing on
@@ -87,7 +91,7 @@ services:
   # /v1/search. To debug directly, add `ports: ["127.0.0.1:8888:8080"]` in
   # docker-compose.override.yml.
   searxng:
-    image: searxng/searxng:2026.9.5-c7f3080aa@sha256:55e1fa15a63ff04e79e213e6aa2837549877b0c6d60757cdb633ae9111cb5fea
+    image: searxng/searxng:2026.10.11-ad46ebd7d@sha256:ddd642cae6eac75412938fd846ddbf440a2df029cfeae8a562b8b205f4e35e25
     restart: unless-stopped
     # Hardening: SearXNG handles arbitrary user queries and proxies third-party
     # engines, so it has the largest abuse surface in this stack. We strip
@@ -133,12 +137,11 @@ services:
   # `mem_limit` keeps a runaway tab from dragging Chrome and the host into
   # swap on small VPS instances.
   lightpanda:
-    image: lightpanda/browser:latest
+    image: lightpanda/browser:1.0.0@sha256:5b84708cb3d9bef841aba4a4cd299f4de0609ac1bd7d4c6fbfcbf168d56b685e
     # LightPanda sends usage telemetry to a third-party endpoint by default.
     # Disable it so the default stack makes no unexpected outbound connections —
-    # important for air-gapped / compliance deployments. Air-gapped operators who
-    # need byte-for-byte reproducibility should additionally pin this image to a
-    # digest (`lightpanda/browser@sha256:...`) instead of the `:latest` tag.
+    # important for air-gapped / compliance deployments. The release and digest
+    # are pinned so renderer updates are deliberate and reproducible.
     environment:
       - LIGHTPANDA_DISABLE_TELEMETRY=true
     # Refuse private/internal destinations in the browser itself, on the
@@ -148,10 +151,8 @@ services:
     # image CMD, so the whole serve line is repeated. The extra CIDRs are the
     # ranges the engine rejects that LightPanda's private group omits.
     #
-    # These flags need a recent image. Unlike the embedded launcher, which just
-    # falls through to the next renderer when a binary rejects them, a stale
-    # cached `:latest` here exits and restart-loops, taking the tier down. Run
-    # `docker compose pull lightpanda` when upgrading.
+    # These flags need a recent image. Validate them before changing the image
+    # pin; run `docker compose pull lightpanda` when upgrading.
     command:
       - "/bin/lightpanda"
       - "serve"

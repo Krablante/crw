@@ -13,7 +13,7 @@ description = "MCP server for interactive browser automation over CDP"
 crw-core = { workspace = true }
 crw-renderer = { workspace = true, features = ["cdp"] }
 
-rmcp = { version = "2", features = ["server", "macros", "transport-io"] }
+rmcp = { version = "3", features = ["server", "macros", "transport-io"] }
 clap = { workspace = true }
 tracing-subscriber = { workspace = true }
 schemars = { workspace = true }
@@ -34,7 +34,7 @@ uuid = { workspace = true }
 url = { workspace = true }
 regex = { workspace = true }
 base62 = "2"
-base64 = "0.22"
+base64 = "0.23"
 anyhow = "1"
 
 [dev-dependencies]

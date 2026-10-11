@@ -52,7 +52,7 @@ const crw = new CrwClient();
 const crw = new CrwClient({ apiKey: "crw_live_..." });
 ```
 
-Sign up for **1000 free credits** (no payment card, no monthly reset) at
+Sign up for **500 free credits, and up to 500 more from onboarding tasks** (no payment card, no monthly reset) at
 <https://fastcrw.com/dashboard> and then set `CRW_API_KEY` in your environment.
 
 ### Self-hosted HTTP server
@@ -167,7 +167,7 @@ Key options (both SDKs):
 | `formats` / `formats` | `string[]` | engine default | `markdown`, `html`, `rawHtml`, `plainText`, `links`, `json`, `summary`, `changeTracking` |
 | `only_main_content` / `onlyMainContent` | `bool` | `true` | strips nav/boilerplate |
 | `render_js` / `renderJs` | `bool` | — | force JS renderer on/off |
-| `renderer` | `string` | — | `auto`, `lightpanda`, `chrome`, `chrome_proxy`, `playwright` |
+| `renderer` | `string` | — | `auto`, `lightpanda`, `chrome`, `chrome_proxy` (self-host may also configure `playwright`) |
 | `wait_for` / `waitFor` | `int` | — | milliseconds to wait after page load |
 | `json_schema` / `jsonSchema` | `dict` | — | JSON Schema for structured LLM extraction; auto-adds `json` format |
 
@@ -211,13 +211,28 @@ Discover all reachable URLs on a site without scraping page content.
 ```python
 # Python
 urls = client.map("https://example.com", max_depth=2, use_sitemap=True)
-print(urls)  # ["https://example.com/about", ...]
+print(urls)            # ["https://example.com/about", ...]
+print(urls.sitemaps)   # ["https://example.com/sitemap.xml", ...]
 ```
 
 ```ts
 // TypeScript
 const urls = await crw.map("https://example.com", { maxDepth: 2, useSitemap: true });
+console.log(urls);            // ["https://example.com/about", ...]
+console.log(urls.sitemaps);   // ["https://example.com/sitemap.xml", ...]
 ```
+
+The sitemap URLs the engine read ride on the returned list as `sitemaps`. The
+list is empty when the site exposes no sitemap or `useSitemap` is off, and
+partial when discovery stops early on `limit`, `timeout` or the internal sitemap
+budget; in local (subprocess) mode the MCP layer caps it at the map limit, so a
+deep sitemap index reports fewer entries there than over HTTP. Iteration,
+indexing, `len` and JSON serialization are unchanged, so existing code keeps
+working; in Python
+the value is now a `list` subclass, so an exact `type(x) is list` check no longer
+matches. Because `sitemaps` is an attribute on the list rather than an element of
+it, it does not carry over to a new list built by a transform (slicing,
+`sorted()`, spread, `structuredClone`); read it off the returned value directly.
 
 ### search
 
@@ -440,7 +455,7 @@ try {
 |---|---|
 | `CRW_API_KEY` | API key for cloud or authenticated self-hosted server |
 | `CRW_API_URL` | Override the default cloud URL with a self-hosted server URL |
-| `CRW_LOCAL` | `1` (or any truthy string except `0`/`false`/`no`) → subprocess mode (no server, no key required) |
+| `CRW_LOCAL` | `1` (or any truthy string except `0`/`false`/`no`) → subprocess mode (no server, no key required). The spawned `crw-mcp` honours it too, so a configured `client.api_url` cannot quietly turn a local run into a remote one. See [MCP](/docs/mcp). |
 | `CRW_BINARY` | Explicit path to the `crw-mcp` binary (skips auto-discovery) |
 
 ---

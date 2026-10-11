@@ -2,6 +2,160 @@
 
 All notable changes to CRW are documented here.
 
+## [0.37.2](https://github.com/fastcrw/crw/compare/v0.37.1...v0.37.2) (2026-09-30)
+
+
+### Bug Fixes
+
+* **mcp:** npm launcher falls back to api.github.com and honours proxies ([8a3360d](https://github.com/fastcrw/crw/commit/8a3360d07a3510fd770d833d2901f93abe0cdffd)), closes [#597](https://github.com/fastcrw/crw/issues/597)
+
+## [0.37.1](https://github.com/fastcrw/crw/compare/v0.37.0...v0.37.1) (2026-09-30)
+
+
+### Bug Fixes
+
+* **renderer:** own the Chrome profile dir and reap the browser tree on Windows ([850bf3a](https://github.com/fastcrw/crw/commit/850bf3a5f34e94a99745834292f0ec0a7c329664)), closes [#594](https://github.com/fastcrw/crw/issues/594)
+
+## [0.37.0](https://github.com/fastcrw/crw/compare/v0.36.0...v0.37.0) (2026-09-29)
+
+
+### Features
+
+* **mcp:** advertise maxAge on crw_scrape so callers can tune the fetch cache ([c34da2d](https://github.com/fastcrw/crw/commit/c34da2d6f97fcbb9f3b225ede4a687eb605e613a))
+* **renderer:** reach the solver tier on hosts that block datacenter addresses ([63762e7](https://github.com/fastcrw/crw/commit/63762e724b115915316bda2fa4944a3ce185a443))
+* **server:** expose and clear the per-host renderer preference learner ([8d50185](https://github.com/fastcrw/crw/commit/8d50185397c0aafd972ef1309288a4705bc6b14a))
+
+
+### Bug Fixes
+
+* **browse:** give script actions an object item schema ([9043cd7](https://github.com/fastcrw/crw/commit/9043cd76301d8ae64705abcbff2349a1dd7b762c)), closes [#578](https://github.com/fastcrw/crw/issues/578)
+* **ci:** stop the release audit calling a healthy publish broken ([a0ac61e](https://github.com/fastcrw/crw/commit/a0ac61e43b7d620da334b0395a0e2c6002b83d8b))
+* **crawl:** classify the current Cloudflare block page as cloudflare ([139a21d](https://github.com/fastcrw/crw/commit/139a21d6801a648ad1c554954b5ca95e8a350b79))
+* **docs:** describe LightPanda as Zig-based, not Rust-based ([b9c1554](https://github.com/fastcrw/crw/commit/b9c15549380f89bff9068957e813e6e6d2bd360f))
+* **mcp:** mode-gate maxAge to proxy mode after review ([ee87661](https://github.com/fastcrw/crw/commit/ee87661db5ee43020c8265b868a98041b47feaab))
+* **release:** keep Cargo.lock in step with the workspace version ([311ee8b](https://github.com/fastcrw/crw/commit/311ee8b8d01cf20c9bf0938a35d1ac5c74f241b3))
+* **release:** publish and link from the fastcrw GitHub org ([8de5ff3](https://github.com/fastcrw/crw/commit/8de5ff377e5fc0145f139d6757efce0d30b523a7))
+* replace dead docs links and keep the legacy image updated ([ee1b1d8](https://github.com/fastcrw/crw/commit/ee1b1d85f125ed33b999f7ae5a75f66f61a39519))
+* **search:** keep github and research results when sources is set ([f3a84f3](https://github.com/fastcrw/crw/commit/f3a84f3cd5a95b3a111d47e3263452d1a312b375))
+* **v2:** accept object-form sources and categories in /v2/search ([c704f19](https://github.com/fastcrw/crw/commit/c704f19d2c7e790896eaec6614518b495be54293))
+* **v2:** do not claim Firecrawl's DNS answer for any unreachable target ([54108c7](https://github.com/fastcrw/crw/commit/54108c736d11a707c4f653378a843b5f31039f34))
+* **v2:** match Firecrawl's success semantics, final URL and error envelope ([5cfcb0e](https://github.com/fastcrw/crw/commit/5cfcb0ea8eb704e05f8448d660bb89c281e16e92))
+
+
+### Performance
+
+* **renderer:** extend the hydration gate to 500 ([a066f65](https://github.com/fastcrw/crw/commit/a066f655c0680d056e2964c51e9fbe35491706ec))
+* **renderer:** stop spending the JS ladder on a 404 with nothing to hydrate ([fc18b2c](https://github.com/fastcrw/crw/commit/fc18b2cf6f610c50f251ad6686d4b99a660aebbe))
+
+## [0.36.0](https://github.com/us/crw/compare/v0.35.1...v0.36.0) (2026-09-19)
+
+
+### Features
+
+* **scrape:** cache the fetch so a repeat scrape skips the network ([601d5f5](https://github.com/us/crw/commit/601d5f50382cd2f793562a822b675a0231be4f0c))
+
+
+### Bug Fixes
+
+* **crawl:** do not fail a job because robots.txt could not be read ([e8eea02](https://github.com/us/crw/commit/e8eea02a0339b52a19f8a0d04f252003f5408974))
+* **crawl:** keep the last robots rule of a file that lands on the size cap ([1e41fb0](https://github.com/us/crw/commit/1e41fb081ab2ee8ddad530ad694b025854e2669e))
+* **extract:** accumulate usage across legs, and report it on /v2/search ([6623dce](https://github.com/us/crw/commit/6623dce395bd72db53d9bf3f0592dfe16ee6eca0))
+* **extract:** forward reasoning_effort from the structured builder ([dc161c1](https://github.com/us/crw/commit/dc161c1b4600ea175dea566a4a4c67e108faa99c))
+* **extract:** stop corrupting markdown for non-HTML sources ([0ae7c40](https://github.com/us/crw/commit/0ae7c40251f042c1664d64a5c377dd306f56ffc1))
+* **extract:** stop the rescue candidate from reintroducing page chrome ([8272600](https://github.com/us/crw/commit/8272600ec378ab388c14a16390bcc27bd63d153f))
+* harden consolidated crawl reliability changes ([5691492](https://github.com/us/crw/commit/5691492669ec2e3a9fa7c35611b0b3a1b0efe23b))
+* **mcp:** let CRW_LOCAL actually keep the run local ([abc05e2](https://github.com/us/crw/commit/abc05e297b4abf22ebe72f74f6a2cc5d7a9830b1)), closes [#557](https://github.com/us/crw/issues/557)
+* preserve crawl and renderer reliability invariants ([65f385a](https://github.com/us/crw/commit/65f385a669aaa21605e0e043c6bb426f65b17d10))
+* **renderer:** connect CDP over every resolved address, not just the first ([77c0c74](https://github.com/us/crw/commit/77c0c74decb96a444a9d5e416d0032cba2770273))
+* **scrape:** scope the page cache per tenant ([e0a583b](https://github.com/us/crw/commit/e0a583b62a1ddb31da87983d92cfe0fa45bd3211))
+* **sdk:** return the map sitemaps and keep local mode local ([76c59c0](https://github.com/us/crw/commit/76c59c08a0f6860840202addb9909eabf09cb307)), closes [#557](https://github.com/us/crw/issues/557)
+* **v2:** carry llmUsage through to_v2_document ([85fe020](https://github.com/us/crw/commit/85fe020a478e7d256ced89a79bd523d43ee20e5f))
+
+## [0.35.1](https://github.com/us/crw/compare/v0.35.0...v0.35.1) (2026-09-10)
+
+
+### Bug Fixes
+
+* **docker:** cross-compile BoringSSL for the arm64 image leg ([7d748e5](https://github.com/us/crw/commit/7d748e584aa0d76c83d2bc0230534bfbb055bea2))
+
+## [0.35.0](https://github.com/us/crw/compare/v0.34.1...v0.35.0) (2026-09-10)
+
+
+### Features
+
+* **renderer:** impersonated-http tier with a real Chrome TLS fingerprint ([8a388ed](https://github.com/us/crw/commit/8a388ed83e0aca41370cc51d3ad1a179fc0d5218))
+
+
+### Bug Fixes
+
+* **release:** read the crate checksum from the sparse index ([ab43c40](https://github.com/us/crw/commit/ab43c40489f3edf446c8cbcd3c56b2c4a7fb9b23))
+
+## [0.34.1](https://github.com/us/crw/compare/v0.34.0...v0.34.1) (2026-09-10)
+
+
+### Bug Fixes
+
+* **renderer:** report failures truthfully, scope breaker verdicts ([36f4a0a](https://github.com/us/crw/commit/36f4a0a7483ac78e9fd16beafcbd0ad25765618c))
+
+## [0.34.0](https://github.com/us/crw/compare/v0.33.0...v0.34.0) (2026-09-08)
+
+
+### Features
+
+* **renderer:** align browser locale with the proxy exit country ([6155ac6](https://github.com/us/crw/commit/6155ac6e670a65f594270f7a39157df8c66644b6)), closes [#385](https://github.com/us/crw/issues/385)
+* **renderer:** let camoufox wait out a JS challenge instead of reporting it ([86766d5](https://github.com/us/crw/commit/86766d5b329bdb2fa8af0f3d197dbae098ee9e6f))
+
+
+### Bug Fixes
+
+* **batch:** retain failed scrape results ([63b00af](https://github.com/us/crw/commit/63b00aff293ee86a17f104f0a237f63a89ad5e1b))
+* keep internal URLs and proxy credentials out of error strings ([59f7a15](https://github.com/us/crw/commit/59f7a15ac0fc8baea7e1ec0af5708b358efb7a7a))
+* **renderer:** escalate lightpanda to a tier the pool actually holds ([5c9f6cc](https://github.com/us/crw/commit/5c9f6cc1676a7162e84778861310ad78ba95ae30))
+* **renderer:** give the chrome_proxy recovery arm time to finish ([595a3c5](https://github.com/us/crw/commit/595a3c53b008fc4bc2b03f38578b7a438b0fb582))
+* **renderer:** keep the HTTP shell from resurrecting a refused wall ([c74bcf3](https://github.com/us/crw/commit/c74bcf365a72d77e025ddfcefd8640f822a1d5c2))
+* **renderer:** poll the interstitial camoufox actually sees ([49a3eb9](https://github.com/us/crw/commit/49a3eb93e22626b86c98f4a5988c4094bc831614))
+* **renderer:** report scrape outcomes truthfully ([294eb3d](https://github.com/us/crw/commit/294eb3d8a7cfb55026da493df9951b9d058a5968))
+* **renderer:** stop camoufox polling out a page that already cleared ([800a30c](https://github.com/us/crw/commit/800a30c8f7c716e293dc64bc24664ddee44c93a6))
+* **renderer:** stop shipping an unclearable wall as a success ([82a56f6](https://github.com/us/crw/commit/82a56f6bfa5f097bd046789a5db647eab2f8045e))
+* **server:** make the retained batch failure legible on every surface ([15e9bb9](https://github.com/us/crw/commit/15e9bb9f3e26e41311071a4c632582d281d565a5))
+* **v2:** report per-URL batch and crawl failures on the errors route ([c486731](https://github.com/us/crw/commit/c486731c52c509b6f9a7d356fef8c5b4d446c450))
+
+## [0.33.0](https://github.com/us/crw/compare/v0.32.0...v0.33.0) (2026-09-02)
+
+
+### Features
+
+* enhance crawl error diagnostics and configurable headers ([93b4c11](https://github.com/us/crw/commit/93b4c117dd7dd569f1f0b9abce8d3416cf162e75))
+
+
+### Bug Fixes
+
+* **crawl:** report unreadable pages and honour per-request headers ([c58a8f6](https://github.com/us/crw/commit/c58a8f6e4d09bff7c5686b1db093f1571fa47988))
+* **deps:** move PDF parsing to lopdf 0.42, clearing RUSTSEC-2026-0187 ([10f4341](https://github.com/us/crw/commit/10f4341eaa9bb957e5b2bcfb7424fdb131e844b1))
+* **extract:** enforce structured output on the chat transports ([aeb55ca](https://github.com/us/crw/commit/aeb55ca844b32197859252679d9a28290aab31d7))
+* **renderer:** don't feed binary bodies to the HTML extractor ([ab5e93e](https://github.com/us/crw/commit/ab5e93e6d116ed1aa5a17c5a4193122fb18b035e))
+* **renderer:** keep the binary-body check off real pages ([4f741d5](https://github.com/us/crw/commit/4f741d57d03170617b30e6dbbc4e83e7af6afbff))
+* **scrape:** classify a wall and an empty result as failures ([96a4b43](https://github.com/us/crw/commit/96a4b4395366cafcd1a6314b7a0af8fb6db82cab))
+
+## [0.32.0](https://github.com/us/crw/compare/v0.31.0...v0.32.0) (2026-08-24)
+
+
+### Features
+
+* **map:** return discovered sitemap document URLs ([c65ea1c](https://github.com/us/crw/commit/c65ea1c607609b3f6c2e7874f2789c307fb56fa6)), closes [#440](https://github.com/us/crw/issues/440)
+* **setup:** register MCP with detected agents on scripted setup ([2cb5f71](https://github.com/us/crw/commit/2cb5f711f48f8bbf04def1e6a62dc44ed3939272))
+
+
+### Bug Fixes
+
+* **browse:** satisfy the lints Rust 1.98 turned on ([a338091](https://github.com/us/crw/commit/a338091983cf697d84bf2e51d251c7538c45832b))
+* **map:** report a sitemap by retrieval, not by entry count ([38b1c1f](https://github.com/us/crw/commit/38b1c1ffd1e4e881e25ea20ffebf17bfc90fa43f)), closes [#440](https://github.com/us/crw/issues/440)
+* **mcp:** bound the map sitemaps list like the links list ([579910a](https://github.com/us/crw/commit/579910a5259a81cc80ad199fddeeed3e43fd54be)), closes [#440](https://github.com/us/crw/issues/440)
+* **mcp:** pair the Smithery API key with the cloud API URL ([566eb85](https://github.com/us/crw/commit/566eb85eaa1d1fa6b3a2fda491f49816ea244a23))
+* **renderer:** stop treating a cleared page as a Cloudflare challenge ([0b91afb](https://github.com/us/crw/commit/0b91afb6f19ed0458cd09a7edcc3e19d1c38b453))
+* **research:** restore arXiv coverage and unbreak the OpenAlex pool ([a942b6d](https://github.com/us/crw/commit/a942b6d303dec0e2461062cab2c74dedf0ba0ec8))
+* **sdk:** follow batch pagination and stop on cancel in both SDKs ([47dd99b](https://github.com/us/crw/commit/47dd99b9ee4b56b13c86d44173af7b1a3ed70893))
+
 ## [0.31.0](https://github.com/us/crw/compare/v0.30.0...v0.31.0) (2026-08-18)
 
 

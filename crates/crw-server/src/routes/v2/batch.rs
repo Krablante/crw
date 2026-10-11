@@ -15,6 +15,7 @@ use crw_core::error::CrwError;
 
 use super::adapters::{DEFAULT_PAGE_LIMIT, V2CrawlStatus, build_crawl_status};
 use super::crawl::{PageQuery, base_url};
+use super::error::V2Error;
 use super::scrape::{V2ScrapeRequest, to_internal};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -40,7 +41,7 @@ pub async fn start_batch(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<V2BatchStartResponse>, AppError> {
+) -> Result<Json<V2BatchStartResponse>, V2Error> {
     let Json(mut raw) = body.map_err(AppError::from)?;
     let obj = raw
         .as_object_mut()
@@ -52,13 +53,13 @@ pub async fn start_batch(
     let urls: Vec<String> = serde_json::from_value(urls_val)
         .map_err(|e| CrwError::InvalidRequest(format!("invalid `urls`: {e}")))?;
     if urls.is_empty() {
-        return Err(AppError::from(CrwError::InvalidRequest(
+        return Err(V2Error::from(CrwError::InvalidRequest(
             "`urls` must contain at least one URL".into(),
         )));
     }
     let max_urls = state.config.crawler.max_batch_urls;
     if urls.len() > max_urls {
-        return Err(AppError::from(CrwError::InvalidRequest(format!(
+        return Err(V2Error::from(CrwError::InvalidRequest(format!(
             "`urls` exceeds the maximum of {max_urls} URLs per batch (got {})",
             urls.len()
         ))));
@@ -90,6 +91,10 @@ pub async fn start_batch(
         .map_err(|e| CrwError::InvalidRequest(format!("invalid batch scrape options: {e}")))?;
     let (mut template, _decomposed, _tier) = to_internal(template_v2)?;
     template.url = String::new();
+    // Same upfront rejections as /v1/batch/scrape: a fault in the caller's
+    // own template is one 400 here, not one placeholder document per URL.
+    crate::state::validate_renderer_pin(template.renderer, template.render_js, &state)?;
+    crw_crawl::single::validate_scrape_template(&template)?;
 
     // Partition URLs into valid / invalid (SSRF-checked, same as v1 scrape).
     // Validation resolves DNS per URL — run it with bounded concurrency,
@@ -115,12 +120,12 @@ pub async fn start_batch(
         if ok { valid.push(u) } else { invalid.push(u) }
     }
     if valid.is_empty() {
-        return Err(AppError::from(CrwError::InvalidRequest(
+        return Err(V2Error::from(CrwError::InvalidRequest(
             "no valid URLs to scrape".into(),
         )));
     }
     if !invalid.is_empty() && !ignore_invalid {
-        return Err(AppError::from(CrwError::InvalidRequest(format!(
+        return Err(V2Error::from(CrwError::InvalidRequest(format!(
             "invalid URLs: {}",
             invalid.join(", ")
         ))));
@@ -143,7 +148,7 @@ pub async fn get_batch(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
-) -> Result<Json<V2CrawlStatus>, AppError> {
+) -> Result<Json<V2CrawlStatus>, V2Error> {
     let (snapshot, created_at) = {
         let jobs = state.crawl_jobs.read().await;
         let job = jobs
@@ -167,10 +172,43 @@ pub async fn get_batch(
     )))
 }
 
-pub async fn cancel_batch(state: State<AppState>, id: Path<Uuid>) -> Result<Json<Value>, AppError> {
+pub async fn cancel_batch(state: State<AppState>, id: Path<Uuid>) -> Result<Json<Value>, V2Error> {
     super::crawl::cancel_crawl(state, id).await
 }
 
-pub async fn get_errors(state: State<AppState>, id: Path<Uuid>) -> Result<Json<Value>, AppError> {
+pub async fn get_errors(state: State<AppState>, id: Path<Uuid>) -> Result<Json<Value>, V2Error> {
     super::crawl::get_errors(state, id).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::AppState;
+    use crw_core::config::AppConfig;
+    use serde_json::json;
+
+    async fn call(body: Value) -> Result<V2BatchStartResponse, V2Error> {
+        let config: AppConfig = toml::from_str("").unwrap();
+        let state = AppState::new(config).unwrap();
+        start_batch(State(state), HeaderMap::new(), Ok(Json(body)))
+            .await
+            .map(|Json(r)| r)
+    }
+
+    /// A template fault is rejected before any URL work on the Firecrawl
+    /// surface too, instead of surfacing as one placeholder per URL.
+    #[tokio::test]
+    async fn v2_start_batch_rejects_screenshot_without_js_before_any_url_work() {
+        let err = call(json!({
+            "urls": ["https://example.com/"],
+            "formats": ["screenshot"],
+            "renderJs": false
+        }))
+        .await
+        .unwrap_err();
+        match &err.0 {
+            CrwError::InvalidRequest(msg) => assert!(msg.contains("screenshot"), "got: {msg}"),
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
 }

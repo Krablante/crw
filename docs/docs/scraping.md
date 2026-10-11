@@ -23,6 +23,8 @@
   </div>
 </div>
 
+**Try it without a key:** run this exact request in the <a href="https://fastcrw.com/playground?url=https%3A%2F%2Fexample.com&mode=scrape" target="_blank" rel="noopener">playground</a> (rate-limited preview, no signup).
+
 ## Scraping a URL with CRW
 
 ### /v1/scrape
@@ -104,6 +106,11 @@ curl -X POST https://api.fastcrw.com/v1/scrape \
 ```
 :::
 
+:::note
+500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-scraping-inline" target="_blank" rel="noopener">Get your API key</a>
+:::
+
 ### Response
 
 ```json
@@ -132,7 +139,7 @@ That is the default CRW success shape: requested content plus a compact metadata
 | `onlyMainContent` | boolean | `true` | Remove nav, footer, and boilerplate before conversion |
 | `renderJs` | boolean or null | `null` | `null` auto-detects, `true` forces browser rendering, `false` stays HTTP-only |
 | `waitFor` | number | -- | Milliseconds to wait after JS rendering |
-| `renderer` | string | `auto` | Pin to a specific renderer: `auto`, `lightpanda`, `chrome`, `chrome_proxy`, `playwright`, or `camoufox`. Non-`auto` values hard-pin (no fallback) and imply `renderJs:true` unless `renderJs:false` is set explicitly. See [JS rendering](#js-rendering) |
+| `renderer` | string | `auto` | Pin to a specific renderer: `auto`, `lightpanda`, `chrome`, `chrome_proxy`, `camoufox`, or `impersonated-http`. Self-hosted instances can also configure `playwright`; the managed cloud does not run it, and pinning a tier an instance has not configured returns HTTP 400. `GET /v1/capabilities` reports the tiers a given instance actually has. Browser-tier values hard-pin (no fallback) and imply `renderJs:true` unless `renderJs:false` is set explicitly; `impersonated-http` is a JS-less Chrome-TLS-impersonating HTTP tier that never implies `renderJs`. It needs a build with `--features impersonated` (the published Docker image has it; `[renderer.impersonated] enabled = false` turns it off at runtime). Check `GET /v1/capabilities` for the tiers a given instance actually serves. See [JS rendering](#js-rendering) |
 | `includeTags` | string[] | `[]` | CSS selectors to keep |
 | `excludeTags` | string[] | `[]` | CSS selectors to remove |
 | `headers` | object | `{}` | Custom HTTP headers, forwarded on both the HTTP and browser render paths. A `User-Agent` here overrides the default. On a browser render they apply to every request the page makes (subresources included), so avoid putting cross-origin-sensitive credentials like `Authorization` here. |
@@ -143,6 +150,8 @@ That is the default CRW success shape: requested content plus a compact metadata
 | `filterMode` | string | -- | `bm25` or `cosine` |
 | `topK` | number | `5` | Number of top chunks to keep |
 | `proxy` | string | -- | Per-request proxy URL |
+| `maxAge` | number | `3600000` | How old a cached copy of this fetch may be, in milliseconds. `0` forces a fresh fetch. Capped at 24 hours. See [Caching](#caching) |
+| `storeInCache` | boolean | `true` | `false` reads the cache but stores nothing |
 | `country` | string | -- | 2-letter ISO 3166-1 alpha-2 country code (lowercase, e.g. `us`, `gb`, `de`). Routes the request through the named residential pool when the `chrome_proxy` renderer tier is configured. Ignored if no proxy tier is set up. See [JS rendering — Per-request country](#js-rendering) |
 | `stealth` | boolean | -- | Override global stealth setting |
 | `jsonSchema` | object | -- | Schema for structured extraction |
@@ -157,6 +166,50 @@ That is the default CRW success shape: requested content plus a compact metadata
 | `debug` | boolean | `false` | When `true`, includes a `debugExtraction` field in the response with a trace of every extraction candidate considered and why one was selected. |
 | `parsers` | object[] | PDF auto-parsed | Firecrawl-compatible document parser directives. Omit for the default (PDFs auto-converted to markdown). Pass `[]` to disable PDF parsing. Pass `[{"type":"pdf","maxPages":10}]` to cap pages. Accepted fields: `type` (`"pdf"`), `mode` (`"auto"` \| `"fast"` \| `"ocr"`), `maxPages`. |
 | `actions` | any | -- | Rejected with a clear error; use `cssSelector` or `xpath` instead |
+
+## Caching
+
+A repeat of the same fetch is served from cache for one hour by default. What
+is cached is the FETCH, not the answer, so what counts as identical is what
+would change the page the server gets back: the URL, `renderer`, `renderJs`,
+`waitFor`, `country`, and any headers you send. Everything you do with the page
+afterwards is not part of it, so a second pass with different `formats`,
+`onlyMainContent`, selectors or a different extraction schema reuses the fetch
+instead of paying for it again.
+
+Caches are per account, never shared between customers.
+
+Requests that carry anything caller-specific are never cached at all: your own
+headers, your own proxy, a stealth override, or a screenshot.
+
+```json
+{ "url": "https://example.com", "formats": ["markdown"], "maxAge": 0 }
+```
+
+Use `maxAge` to choose your own trade-off:
+
+| You are scraping | Suggested `maxAge` |
+|---|---|
+| Live prices, flight positions, availability, anything that moves by the minute | `0` |
+| News and feeds | a few minutes, e.g. `300000` |
+| Documentation, reference pages, filings, archived records | hours, up to the 24h ceiling |
+
+`0` disables the cache for that call and always fetches. The ceiling is 24 hours,
+so a page can never be pinned for longer than a day.
+
+A response served from cache says so: `cached: true` on `/v1`, and
+`metadata.cacheState: "hit"` on the Firecrawl-compatible surface.
+
+Two things are never cached, whatever you pass:
+
+- **`changeTracking`.** It compares a live fetch against the `previous` snapshot
+  you send, so replaying an earlier answer would hide the very change you asked
+  about.
+- **Failed scrapes.** A block page or an error is never stored, so a retry always
+  gets a real attempt.
+
+A cached response is billed the same as a fresh one — caching buys latency, not
+a discount.
 
 ## Formats
 

@@ -2,12 +2,14 @@ use crw_core::Deadline;
 use crw_core::config::{BUILTIN_UA_POOL, ExtractionConfig, LlmConfig};
 use crw_core::error::CrwResult;
 use crw_core::types::{
-    BlockOutcome, ChangeTrackingMode, FetchResult, OutputFormat, ScrapeData, ScrapeRequest,
-    resolve_pinned_renderer, resolve_render_js,
+    BlockOutcome, ChangeTrackingMode, FetchResult, OutputFormat, RequestedRenderer, ScrapeData,
+    ScrapeRequest, resolve_pinned_renderer, resolve_render_js,
 };
 use crw_renderer::FallbackRenderer;
 use crw_renderer::http_only::HttpFetcher;
 use crw_renderer::traits::PageFetcher;
+
+use crate::page_cache;
 use regex::Regex;
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
@@ -106,6 +108,44 @@ pub async fn scrape_url(
     })
 }
 
+/// Reject the faults in a scrape template that no fetch can repair, before any
+/// network work. Shared by the single scrape and the batch route, so a bad
+/// template is one 400 on both surfaces rather than one placeholder document
+/// per URL labelled as a block.
+pub fn validate_scrape_template(req: &ScrapeRequest) -> CrwResult<()> {
+    if req.actions.is_some() {
+        return Err(crw_core::error::CrwError::InvalidRequest(
+            "The 'actions' parameter is not yet supported. Use cssSelector or xpath for element targeting.".into()
+        ));
+    }
+    // A screenshot is captured via CDP and cannot be produced on the HTTP-only
+    // path. An explicit `renderJs:false` + `screenshot` is contradictory: reject
+    // it rather than silently return a null screenshot.
+    if req.formats.contains(&OutputFormat::Screenshot) && req.render_js == Some(false) {
+        return Err(crw_core::error::CrwError::InvalidRequest(
+            "screenshot format requires JS rendering; remove renderJs:false (or omit it)".into(),
+        ));
+    }
+    // The impersonated tier executes no JS and has no DOM to capture, so an
+    // explicit pin on it is contradictory with both JS-rendering requests.
+    // Mirrors the renderJs:false + screenshot rejection just above.
+    if req.renderer == Some(RequestedRenderer::ImpersonatedHttp) {
+        if req.render_js == Some(true) {
+            return Err(crw_core::error::CrwError::InvalidRequest(
+                "renderer 'impersonated-http' never executes JS; remove renderJs:true (or omit it)"
+                    .into(),
+            ));
+        }
+        if req.formats.contains(&OutputFormat::Screenshot) {
+            return Err(crw_core::error::CrwError::InvalidRequest(
+                "renderer 'impersonated-http' has no DOM to capture; remove the screenshot format"
+                    .into(),
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn scrape_url_inner(
     req: &ScrapeRequest,
@@ -117,21 +157,21 @@ async fn scrape_url_inner(
     render_js_default: Option<bool>,
     deadline: Deadline,
 ) -> CrwResult<ScrapeData> {
-    // Reject unsupported `actions` parameter early with a clear error.
-    if req.actions.is_some() {
-        return Err(crw_core::error::CrwError::InvalidRequest(
-            "The 'actions' parameter is not yet supported. Use cssSelector or xpath for element targeting.".into()
-        ));
-    }
+    validate_scrape_template(req)?;
 
     // Determine whether stealth headers should be injected for this request.
     let inject_stealth = req.stealth.unwrap_or(default_stealth);
 
     let pinned = resolve_pinned_renderer(req.renderer);
 
-    // "Pinned implies JS" — if user named a non-auto renderer but didn't set
-    // renderJs, force JS so auto-gating doesn't silently bypass the pin.
-    let effective_render_js_request = if pinned.is_some() && req.render_js.is_none() {
+    // "Pinned implies JS": if the user named a non-auto BROWSER renderer but
+    // didn't set renderJs, force JS so auto-gating doesn't silently bypass
+    // the pin. The impersonated-http tier is the one wire-level pin that
+    // never executes JS (`RequestedRenderer::implies_js`), so it is exempt:
+    // the pin chooses a transport, and a renderJs coercion would divert it
+    // into the forced-JS arm it cannot serve.
+    let pin_implies_js = req.renderer.is_some_and(|r| r.implies_js());
+    let effective_render_js_request = if pin_implies_js && req.render_js.is_none() {
         Some(true)
     } else {
         req.render_js
@@ -142,25 +182,21 @@ async fn scrape_url_inner(
     // render_js_default=true and a per-request proxy still reaches the JS renderer.
     let effective_render_js = resolve_render_js(effective_render_js_request, render_js_default);
 
-    // A screenshot is captured via CDP and cannot be produced on the HTTP-only
-    // path. An explicit `renderJs:false` + `screenshot` is contradictory — reject
-    // it rather than silently return a null screenshot. For the default/auto case
-    // the renderer forces the CDP path (see FallbackRenderer::fetch), and the
-    // temp HTTP fetcher below is skipped so the screenshot is never dropped.
+    // For the default/auto case the renderer forces the CDP path for a
+    // screenshot (see FallbackRenderer::fetch), and the temp HTTP fetcher below
+    // is skipped so the screenshot is never dropped.
     let wants_screenshot = req.formats.contains(&OutputFormat::Screenshot);
-    if wants_screenshot && req.render_js == Some(false) {
-        return Err(crw_core::error::CrwError::InvalidRequest(
-            "screenshot format requires JS rendering; remove renderJs:false (or omit it)".into(),
-        ));
-    }
 
-    // Validate pinned renderer is available — fail fast with a 400 instead of
-    // letting the request reach the dispatcher with a hard-pin to a missing pool.
-    // Skip validation when renderJs:false is honored (HTTP-only ignores the pin).
+    // Validate pinned renderer is available: fail fast with a 400 instead of
+    // letting the request reach the dispatcher with a hard-pin to a missing
+    // pool. Skip validation when renderJs:false is honored for a BROWSER pin
+    // (HTTP-only ignores that pin). An impersonated-http pin is validated
+    // regardless of the resolved renderJs: it is a transport choice, and a
+    // global render_js_default=false must not silently drop it to plain HTTP.
     if let Some(name) = pinned
-        && effective_render_js != Some(false)
+        && (effective_render_js != Some(false) || !pin_implies_js)
     {
-        let available = renderer.js_renderer_names();
+        let available = renderer.available_renderer_names();
         if !available.contains(&name) {
             return Err(crw_core::error::CrwError::InvalidRequest(format!(
                 "renderer '{}' not available; configured renderers: [{}]. \
@@ -178,70 +214,180 @@ async fn scrape_url_inner(
     // temp fetcher.
     let needs_temp_fetcher = req.stealth.is_some_and(|s| s != default_stealth);
 
-    let mut fetch_result = if needs_temp_fetcher {
-        // Rotate UA from built-in pool when stealth is active, so the request
-        // looks like a real browser even for per-request stealth overrides.
-        let effective_ua = if inject_stealth {
-            BUILTIN_UA_POOL[rand::random_range(0..BUILTIN_UA_POOL.len())].to_string()
-        } else {
-            user_agent.to_string()
-        };
-
-        if effective_render_js == Some(false) && !wants_screenshot {
-            // HTTP-only temp fetcher with per-request stealth. Honor REQUEST_PROXY
-            // so a stealth-override request still egresses through the resolved
-            // proxy — fail-closed, a set proxy is never bypassed.
-            let temp_http = match crw_renderer::REQUEST_PROXY
-                .try_with(|p| p.clone())
-                .ok()
-                .flatten()
-            {
-                Some(entry) => HttpFetcher::with_proxy(
-                    &effective_ua,
-                    entry.raw(),
-                    inject_stealth,
-                    std::time::Duration::from_secs(30),
-                )?,
-                None => HttpFetcher::new(&effective_ua, None, inject_stealth),
-            };
-            temp_http
-                .fetch(&req.url, &req.headers, req.wait_for, deadline)
-                .await?
-        } else {
-            // JS rendering needed (or auto-detect): use the shared renderer which
-            // has CDP backends configured. Inject stealth headers via custom headers
-            // so the shared renderer's CDP connections are still used.
-            let mut merged_headers = req.headers.clone();
-            if inject_stealth {
-                merged_headers
-                    .entry("User-Agent".to_string())
-                    .or_insert(effective_ua);
-            }
-            renderer
-                .fetch_hinted(
-                    &req.url,
-                    &merged_headers,
-                    effective_render_js_request,
-                    req.wait_for,
-                    pinned,
-                    req.force_cloak.unwrap_or(false),
-                    deadline,
-                )
-                .await?
-        }
-    } else {
-        renderer
-            .fetch_hinted(
-                &req.url,
-                &req.headers,
-                effective_render_js_request,
-                req.wait_for,
-                pinned,
-                req.force_cloak.unwrap_or(false),
-                deadline,
-            )
-            .await?
+    // ---- page cache ----
+    //
+    // Reuse a page we already fetched instead of fetching it again. What is
+    // cached is the FETCH, never the extraction, so a second pass with a
+    // different schema is a hit and still runs its own extraction. The
+    // published contract (`docs/docs/scraping.md`) is one hour by default,
+    // clamped to 24 hours, `maxAge: 0` always fetches.
+    //
+    // Placed after the pinned-renderer availability check above: a pin this
+    // deployment cannot serve must still 400 rather than be answered from
+    // cache.
+    let cache_max_age = page_cache::effective_max_age(req.max_age);
+    let cacheable = !cache_max_age.is_zero()
+        // The capture belongs to the request that asked for it, and it forces
+        // the CDP path.
+        && !wants_screenshot
+        // Change tracking diffs a LIVE fetch against the caller's previous
+        // snapshot. Replaying a page would report `unchanged` for a page that
+        // did change: a silent wrong answer, so it is keyed on the format the
+        // diff actually runs on (see the changeTracking phase below).
+        && !req.formats.contains(&OutputFormat::ChangeTracking)
+        // Caller egress. A caller proxy is theirs, and a rotating one is meant
+        // to vary.
+        && req.proxy.is_none()
+        && req.proxy_list.is_empty()
+        && req.proxy_rotation.is_none()
+        // Caller headers are where a cookie or an authorization token lives, so
+        // a header-bearing fetch is personal to that caller: it is never stored
+        // and never read. Keying on them would technically separate callers,
+        // but it would still hold a logged-in page in memory for an hour after
+        // the session that fetched it was revoked, and it would put the token
+        // itself in the key. This is what keeps a cached page to what any
+        // anonymous caller would have received.
+        && req.headers.is_empty()
+        // The stealth-override arm draws a fresh random user agent per request
+        // (below), so its fetch is not reproducible from the request alone.
+        && !needs_temp_fetcher;
+    // A fetch that escalated to a browser holds a rendered DOM, which is not
+    // what a caller reading the HTTP source would have got. Requests that can
+    // escalate and requests that cannot therefore keep separate entries. This
+    // mirrors `escalation_eligible` below, minus the content type, which is not
+    // known until the page is in hand.
+    let may_escalate = effective_render_js != Some(false)
+        && !needs_temp_fetcher
+        && !renderer.js_renderer_names().is_empty()
+        && req.formats.contains(&OutputFormat::Markdown);
+    let cache_key = cacheable.then(|| {
+        // The resolved proxy reaches this function only through the task-local
+        // `scrape_url` scoped it into. Keyed on the server address, never on
+        // `raw()`, which carries `user:pass`.
+        // The FULL proxy URL, hashed by `build_key`: a rotating residential pool
+        // is one gateway host whose exit is chosen by the session token in the
+        // credentials, so keying on the host alone would collapse every exit
+        // onto one entry.
+        let proxy_id = crw_renderer::REQUEST_PROXY
+            .try_with(|p| p.as_ref().map(|e| e.raw().to_string()))
+            .ok()
+            .flatten();
+        page_cache::build_key(&page_cache::KeyInputs {
+            url: &req.url,
+            headers: &req.headers,
+            // The value actually handed to the renderer, not the resolved bool
+            // used for the temp-fetcher gate.
+            render_js: effective_render_js_request,
+            wait_for: req.wait_for,
+            renderer_pin: pinned,
+            force_cloak: req.force_cloak.unwrap_or(false),
+            country: req.country.as_deref(),
+            proxy_id: proxy_id.as_deref(),
+            user_agent,
+            cache_scope: req.cache_scope.as_deref(),
+            may_escalate,
+        })
+    });
+    // A tight budget makes the renderer ladder skip tiers without setting any
+    // flag on the result, so the budget a fetch ran under travels with it. This
+    // is the READER's budget: what this request could have achieved on its own.
+    // The writer's is measured at commit time, from what was actually left when
+    // the page was settled, because a request can start rich and still arrive at
+    // the escalation decision with nothing.
+    let reader_budget_bucket = page_cache::budget_bucket(deadline.remaining().as_millis() as u64);
+    let cache_hit = match &cache_key {
+        Some(key) => page_cache::lookup(key, cache_max_age, reader_budget_bucket).await,
+        None => None,
     };
+    let from_cache = cache_hit.is_some();
+
+    let mut fetch_result = match cache_hit {
+        Some(hit) => hit,
+        None => {
+            if needs_temp_fetcher {
+                // Rotate UA from built-in pool when stealth is active, so the request
+                // looks like a real browser even for per-request stealth overrides.
+                let effective_ua = if inject_stealth {
+                    BUILTIN_UA_POOL[rand::random_range(0..BUILTIN_UA_POOL.len())].to_string()
+                } else {
+                    user_agent.to_string()
+                };
+
+                // The impersonated pin never coerces renderJs (see above) and is served
+                // by the shared renderer's early pin arm, so it must not be diverted
+                // into this plain-HTTP temp fetcher either.
+                let is_impersonated_pin = !pin_implies_js && pinned.is_some();
+                if effective_render_js == Some(false) && !wants_screenshot && !is_impersonated_pin {
+                    // HTTP-only temp fetcher with per-request stealth. Honor REQUEST_PROXY
+                    // so a stealth-override request still egresses through the resolved
+                    // proxy — fail-closed, a set proxy is never bypassed.
+                    let temp_http = match crw_renderer::REQUEST_PROXY
+                        .try_with(|p| p.clone())
+                        .ok()
+                        .flatten()
+                    {
+                        Some(entry) => HttpFetcher::with_proxy(
+                            &effective_ua,
+                            entry.raw(),
+                            inject_stealth,
+                            std::time::Duration::from_secs(30),
+                        )?,
+                        None => HttpFetcher::new(&effective_ua, None, inject_stealth),
+                    };
+                    temp_http
+                        .fetch(&req.url, &req.headers, req.wait_for, deadline)
+                        .await?
+                } else {
+                    // JS rendering needed (or auto-detect): use the shared renderer which
+                    // has CDP backends configured. Inject stealth headers via custom headers
+                    // so the shared renderer's CDP connections are still used.
+                    let mut merged_headers = req.headers.clone();
+                    if inject_stealth {
+                        merged_headers
+                            .entry("User-Agent".to_string())
+                            .or_insert(effective_ua);
+                    }
+                    renderer
+                        .fetch_hinted(
+                            &req.url,
+                            &merged_headers,
+                            effective_render_js_request,
+                            req.wait_for,
+                            pinned,
+                            req.force_cloak.unwrap_or(false),
+                            deadline,
+                        )
+                        .await?
+                }
+            } else {
+                renderer
+                    .fetch_hinted(
+                        &req.url,
+                        &req.headers,
+                        effective_render_js_request,
+                        req.wait_for,
+                        pinned,
+                        req.force_cloak.unwrap_or(false),
+                        deadline,
+                    )
+                    .await?
+            }
+        }
+    };
+
+    // When the network actually answered. Extraction sits between here and the
+    // commit and can take seconds, so timestamping at commit would let a slow
+    // old fetch overwrite a newer one while claiming to be fresher.
+    let fetched_at = std::time::Instant::now();
+    // Snapshot for the cache while the result is still whole: `raw_bytes` is
+    // take()n below for PDFs, and the JS escalation later overwrites only some
+    // of these fields in place. Skipped when the result already cannot be
+    // stored, so a 50MB PDF that will be rejected is not deep-copied first.
+    let worth_a_snapshot = (200..300).contains(&fetch_result.status_code)
+        && !fetch_result.truncated
+        && !fetch_result.deadline_exceeded;
+    let mut cache_candidate =
+        (cache_key.is_some() && !from_cache && worth_a_snapshot).then(|| fetch_result.clone());
 
     let warning = derive_target_warning(&fetch_result);
     // Per-request debug collector — shared across the multi-attempt JS
@@ -266,6 +412,7 @@ async fn scrape_url_inner(
     ) -> crw_extract::OwnedExtractInput {
         crw_extract::OwnedExtractInput {
             raw_html: fr.html.clone(),
+            content_type: fr.content_type.clone(),
             source_url: fr.url.clone(),
             status_code: fr.status_code,
             rendered_with: fr.rendered_with.clone(),
@@ -307,6 +454,16 @@ async fn scrape_url_inner(
     };
 
     let mut effective_warning = warning;
+    // Whether this fetch is safe to cache from a "is it actually the page"
+    // point of view. A request that cannot escalate (json-only, for instance)
+    // may be holding an unrendered shell, and pinning that shell would serve it
+    // to every later reader. Defaults true: a PDF has no shell problem, it
+    // never escalates and its bytes are the document.
+    let mut fetch_is_not_a_shell = true;
+    // Set when a JS escalation was accepted, carrying the renderer identity of
+    // the fetch that actually produced the body.
+    let mut escalated_renderer: Option<(Option<String>, Option<crw_core::types::RenderDecision>)> =
+        None;
     let mut data = if let Some(bytes) = pdf_bytes {
         let source = crate::pdf::PdfSource {
             source_url: fetch_result.url.clone(),
@@ -384,9 +541,18 @@ async fn scrape_url_inner(
         let md_is_low_quality = md_quality
             .as_ref()
             .is_some_and(crw_extract::quality::is_low_quality);
+        // `impersonated-http` belongs here for the same reason `http` does: it
+        // executes no JS, so a 2xx whose markdown comes out empty is exactly
+        // the gap this second-chance escalation exists to close. Leaving it out
+        // would mean a page the auto hop cleared at the TLS layer, but whose
+        // content is client-rendered, never reaches a browser from this layer
+        // either.
         let used_low_tier = matches!(
             prior_renderer,
-            Some("http") | Some("http_only_fallback") | Some("lightpanda")
+            Some("http")
+                | Some("http_only_fallback")
+                | Some("lightpanda")
+                | Some("impersonated-http")
         );
         // Only escalate on 2xx here. Renderer-level (lib.rs) already handles
         // soft-block status codes (401/403/405/406/410/412/429/451/503) via its
@@ -402,6 +568,14 @@ async fn scrape_url_inner(
         // Never JS-render a PDF: even when parsing is disabled (`parsers: []`)
         // the document has no DOM to escalate into.
         && fetch_result.content_type.as_deref() != Some("application/pdf");
+
+        // Deliberately NOT `escalation_eligible`: being allowed to escalate is
+        // not evidence that escalating happened. The escalation can be skipped
+        // for budget, find no chrome tier, exhaust its ladder, or fail
+        // outright, and each of those leaves the thin body in place. Storing a
+        // thin page pins it for every later reader, so a thin page is simply
+        // never stored.
+        fetch_is_not_a_shell = !md_is_byte_thin;
 
         let escalate_for_quality = escalate_for_quality(
             md_is_byte_thin,
@@ -430,12 +604,60 @@ async fn scrape_url_inner(
         // and hide the real outcome behind a fabricated timeout.
         let escalation_budget = deadline.remaining();
         let has_escalation_budget = escalation_budget >= crw_renderer::MIN_TIER_BUDGET;
+        // If the prior tier was lightpanda (returned 200 with thin/no content that
+        // fooled the renderer-level thinness check), escalate to chrome, and when
+        // this deployment runs no Chrome sidecar, to whatever stronger tier it does
+        // have. Pinning the bare literal made the second case a dead end: the pool
+        // rejects a name it does not hold outright, so the escalation failed on the
+        // pin rather than on the page and a configured, healthy tier was never
+        // reached. Chrome stays the first choice so a pool that holds it behaves
+        // exactly as before, including for a host the preference learner has already
+        // promoted to chrome; `auto_ladder_names` supplies the fallback and drops
+        // the tiers the auto chain would not have entered by itself.
+        // `None` means there is nothing above lightpanda, so the escalation is
+        // skipped rather than dispatched: "auto" would re-render the same tier for
+        // the same thin result, and a pin the pool cannot satisfy only produces a
+        // misleading failure.
+        // Otherwise (http tier), pass the caller's pin through, or `None` so
+        // the chain decides and chrome is reached through the existing
+        // failover path.
+        let escalation_target: Option<&str> = if prior_renderer == Some("lightpanda") {
+            renderer.lightpanda_escalation_target()
+        } else {
+            pinned
+        };
+        let has_escalation_target =
+            escalation_target.is_some() || prior_renderer != Some("lightpanda");
         let should_escalate = (md_is_byte_thin || escalate_for_quality)
             && used_low_tier
             && !js_ladder_exhausted
             && should_escalate_status
             && escalation_eligible
-            && has_escalation_budget;
+            && has_escalation_budget
+            && has_escalation_target;
+        if (md_is_byte_thin || escalate_for_quality)
+            && used_low_tier
+            && should_escalate_status
+            && escalation_eligible
+            && has_escalation_budget
+            && !has_escalation_target
+        {
+            tracing::debug!(
+                url = %req.url,
+                pool = ?renderer.auto_ladder_names(),
+                "skipping JS escalation: no tier above lightpanda in this pool"
+            );
+            // Say so on the response as well. The thin body ships as a
+            // success, and without this line nothing tells the operator that
+            // the deployment has no browser tier to render the page with.
+            let skip_warning = "JS escalation skipped: no chrome tier is configured above \
+                                lightpanda; add one for full SPA rendering"
+                .to_string();
+            effective_warning = Some(match effective_warning {
+                Some(w) => format!("{w}; {skip_warning}"),
+                None => skip_warning,
+            });
+        }
         if (md_is_byte_thin || escalate_for_quality)
             && used_low_tier
             && should_escalate_status
@@ -450,16 +672,6 @@ async fn scrape_url_inner(
             );
         }
         if should_escalate {
-            // If the prior tier was lightpanda (returned 200 with thin/no content
-            // that fooled the renderer-level thinness check), force chrome on the
-            // escalation. Falling back to "auto" would just hit lightpanda again.
-            // Otherwise (http tier), let the chain decide so chrome can be reached
-            // through the existing failover path.
-            let escalation_target: Option<&str> = if prior_renderer == Some("lightpanda") {
-                Some("chrome")
-            } else {
-                pinned
-            };
             let quality_score_before = md_quality.as_ref().map(|q| q.score);
             tracing::info!(
                 url = %req.url,
@@ -516,6 +728,16 @@ async fn scrape_url_inner(
                         let accept =
                             js_md_len >= retry_threshold && (http_was_thin || quality_improved);
                         if accept {
+                            // Remember which tier really produced the body, so
+                            // the entry assembled after the swap below can say
+                            // so. Without it a replay reports the discarded
+                            // tier, `used_low_tier` turns true, and every hit
+                            // re-runs this escalation: the exact cost the cache
+                            // exists to remove.
+                            escalated_renderer = Some((
+                                js_fetch.rendered_with.clone(),
+                                js_fetch.render_decision.clone(),
+                            ));
                             data = js_data;
                             // The escalation re-rendered via CDP, so a screenshot (if
                             // requested) lives on `js_fetch`, not the original low-tier
@@ -585,6 +807,13 @@ async fn scrape_url_inner(
         &fetch_result.url,
         fetch_result.final_url.as_deref(),
     );
+    // The URL actually read, for `/v2`'s Firecrawl-compatible `metadata.url`.
+    // Stamped unconditionally, NOT gated on `redirect_is_material`: that gate
+    // exists to decide whether a redirect is worth WARNING about (it ignores a
+    // bare http→https or trailing-slash hop), and Firecrawl reports the final
+    // URL whether or not the hop was interesting.
+    data.metadata.final_url = fetch_result.final_url.clone();
+
     // Surface redirect mismatch as warning. Helps detect cases like
     // northernair.ca/history.htm silently 302'ing to the homepage — extraction
     // looks "successful" but the user got the wrong page.
@@ -603,6 +832,72 @@ async fn scrape_url_inner(
         (Some(w), None) | (None, Some(w)) => Some(w),
         (None, None) => None,
     };
+
+    // ---- page cache: commit ----
+    //
+    // Here rather than at the fetch site, because only now is it known whether
+    // the page is worth replaying: the JS escalation has run and the anti-bot
+    // verdict is stamped. Here rather than at the end, because the LLM legs
+    // below can fail and the caller who retries ten seconds later should not
+    // pay for the fetch again.
+    let escalated = escalated_renderer.is_some();
+    if let Some(key) = cache_key.as_ref() {
+        // Assemble the entry rather than storing whichever struct is lying
+        // around. An accepted escalation lends only its body to `fetch_result`,
+        // so the merged view is what a fresh request returns; the renderer
+        // identity is corrected to the tier that really produced the body,
+        // which is both true and what stops a replay from escalating again.
+        //
+        // This also runs when the base fetch was a HIT: an escalation on top of
+        // a stale thin entry has just produced a better page, and writing it
+        // back is the only thing that can unstick that entry before its TTL.
+        let candidate = match escalated_renderer.take() {
+            Some((rendered_with, render_decision)) => {
+                let mut merged = fetch_result.clone();
+                merged.rendered_with = rendered_with;
+                merged.render_decision = render_decision;
+                // An escalated page came through a browser, so it is never the
+                // PDF branch and never carries raw bytes.
+                merged.raw_bytes = None;
+                Some(merged)
+            }
+            None => cache_candidate.take(),
+        };
+        let worth_replaying = candidate.as_ref().is_some_and(|candidate| {
+            (200..300).contains(&candidate.status_code)
+            // A partial DOM snapshotted on budget expiry is a 200 with a body.
+            && !candidate.truncated
+            && !candidate.deadline_exceeded
+            // A challenge page is also a 200 with a body. Caching one would
+            // serve the wall to everyone and fight the clearance ladder.
+            && data.block.is_none()
+            && data.http_error().is_none()
+            // Gated on the markdown PRODUCED, not the format requested: an
+            // extract request asks only for `json` yet computes markdown
+            // internally, and that is the path this feature exists for.
+            && data.markdown.as_deref().is_some_and(|md| !md.trim().is_empty())
+            // A thin body is treated as an unrendered shell whatever the
+            // request asked for: pinning one would serve it to every later
+            // reader for the whole window.
+            && fetch_is_not_a_shell
+        });
+        // Firecrawl's write switch. Reads stay allowed: the field is about what
+        // we keep, not about what we may reuse.
+        if let (true, Some(candidate)) = (
+            worth_replaying && req.store_in_cache != Some(false),
+            candidate,
+        ) {
+            // The WRITER's bucket, measured now rather than before the fetch. A
+            // request can start with a minute and still reach the escalation
+            // decision with nothing left, and it is that remainder, not the
+            // starting budget, that decided which tier produced this page.
+            let writer_bucket = page_cache::budget_bucket(deadline.remaining().as_millis() as u64);
+            page_cache::store(key.clone(), candidate, writer_bucket, fetched_at).await;
+        }
+    }
+    // A hit that then escalated returned a body fetched live milliseconds ago,
+    // so it is not a cached answer however it started.
+    data.cached = from_cache && !escalated;
 
     // Phase 4: LLM structured extraction
     // Merge Firecrawl-compatible extract.schema into json_schema if not already set.
@@ -848,9 +1143,16 @@ async fn scrape_url_inner(
                     {
                         Ok(result) => {
                             current_json = Some(result.value);
-                            if data.llm_usage.is_none() {
-                                data.llm_usage = result.usage;
-                            }
+                            // ACCUMULATE, never overwrite-if-empty. This is a
+                            // second structured call, independent of the
+                            // top-level `json` format, so a request asking for
+                            // both ran two models and dropped the second one's
+                            // tokens on the floor. The SaaS bills off these
+                            // counts, so the difference was unbilled work.
+                            crw_core::types::LlmUsage::accumulate(
+                                &mut data.llm_usage,
+                                result.usage,
+                            );
                         }
                         Err(e) => return Err(e),
                     }
@@ -1375,6 +1677,20 @@ pub(crate) fn classify_block(
             reason: "cloudflare block page (cf-error-code)".to_string(),
         });
     }
+    // Cloudflare's CURRENT block-page template carries no `cf-error-code` span
+    // at all (a live capture: 0 occurrences), so the arm above never sees it
+    // and the page fell through to `generic_block`. Its structural markers are
+    // the `cf-error-details` container and the `block_headline` translation
+    // key on the heading; require both so a page that merely mentions one
+    // token in prose cannot trip this. The vendor stamp is what the routing
+    // learner counts; routing itself never reads `vendor`, so this arm cannot
+    // move a request between tiers.
+    if html.contains("cf-error-details") && html.contains(r#"data-translate="block_headline""#) {
+        return Some(BlockOutcome {
+            vendor: "cloudflare".to_string(),
+            reason: "cloudflare block page (cf-error-details)".to_string(),
+        });
+    }
     // Vercel's bot-check interstitial beats the guard too — the real page (with
     // its "Website owner? Click here to fix" link) extracts to ~135 bytes, over
     // threshold, so antibot::classify's Vercel pattern (which requires this same
@@ -1513,6 +1829,7 @@ fn build_byok_llm_config(req: &ScrapeRequest, server_cfg: Option<&LlmConfig>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crw_core::config::{RendererConfig, StealthConfig};
 
     const THRESH: usize = 100;
 
@@ -2084,6 +2401,29 @@ mod tests {
     }
 
     #[test]
+    fn classify_block_modern_cf_block_page_without_error_code_span() {
+        // The CURRENT Cloudflare block template (scrubbed live capture) has no
+        // `cf-error-code` span, so the arm above it never matched and the page
+        // fell through to `generic_block`, invisible to the routing learner.
+        let html = include_str!("../tests/fixtures/cloudflare_1020_block.html");
+        assert!(!html.contains(r#"<span class="cf-error-code">"#));
+        let md = "x".repeat(500);
+        let out = classify_block(
+            403,
+            Some("text/html"),
+            html,
+            Some(&md),
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("the block page must classify");
+        assert_eq!(out.vendor, "cloudflare");
+        assert!(out.reason.contains("cf-error-details"), "{}", out.reason);
+    }
+
+    #[test]
     fn classify_block_cf_error_code_marker_alone_is_not_enough() {
         // Negative: a page that legitimately renders a `cf-error-code` span
         // (e.g. a status/monitoring dashboard embedding one as a live example,
@@ -2580,5 +2920,1036 @@ mod tests {
             "<html><body>Google broke reCAPTCHA for de-googled Android users</body></html>",
         ));
         assert!(warning.is_none(), "got false-positive: {warning:?}");
+    }
+
+    // ── canonical_status_text ───────────────────────────────────────────────
+
+    #[test]
+    fn canonical_status_text_maps_every_documented_code() {
+        let cases: [(u16, &str); 13] = [
+            (400, "Bad Request"),
+            (401, "Unauthorized"),
+            (403, "Forbidden"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (408, "Request Timeout"),
+            (410, "Gone"),
+            (429, "Too Many Requests"),
+            (451, "Unavailable For Legal Reasons"),
+            (500, "Internal Server Error"),
+            (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
+            (504, "Gateway Timeout"),
+        ];
+        for (code, text) in cases {
+            assert_eq!(canonical_status_text(code), text, "status {code}");
+        }
+    }
+
+    #[test]
+    fn canonical_status_text_falls_back_to_error_for_unmapped_codes() {
+        for code in [200, 301, 402, 406, 418, 499, 501, 507, 599] {
+            assert_eq!(
+                canonical_status_text(code),
+                "Error",
+                "status {code} should not have a specific mapping"
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_status_text_boundary_around_a_mapped_code() {
+        // 429 is mapped, its neighbors are not.
+        assert_eq!(canonical_status_text(428), "Error");
+        assert_eq!(canonical_status_text(429), "Too Many Requests");
+        assert_eq!(canonical_status_text(430), "Error");
+    }
+
+    // ── change_tracking_mode_label ──────────────────────────────────────────
+
+    fn ct_opts(modes: Vec<ChangeTrackingMode>) -> crw_core::types::ChangeTrackingOptions {
+        crw_core::types::ChangeTrackingOptions {
+            modes,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn change_tracking_label_binary_for_non_text_content_type() {
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![]), Some("image/png")),
+            "binary"
+        );
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![]), Some("application/octet-stream")),
+            "binary"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_empty_modes_defaults_to_git_diff() {
+        // `opts.modes.is_empty()` counts as gitDiff per the doc comment.
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![]), None),
+            "gitDiff"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_explicit_git_diff_only() {
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![ChangeTrackingMode::GitDiff]), None),
+            "gitDiff"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_json_only() {
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![ChangeTrackingMode::Json]), None),
+            "json"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_mixed_modes() {
+        assert_eq!(
+            change_tracking_mode_label(
+                &ct_opts(vec![ChangeTrackingMode::GitDiff, ChangeTrackingMode::Json]),
+                None
+            ),
+            "mixed"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_content_type_none_is_text() {
+        // No content type means "assume text" (`is_none_or`).
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![ChangeTrackingMode::Json]), None),
+            "json"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_content_type_case_and_charset_insensitive() {
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![]), Some("TEXT/PLAIN; charset=utf-8")),
+            "gitDiff"
+        );
+        assert_eq!(
+            change_tracking_mode_label(&ct_opts(vec![]), Some("application/XML")),
+            "gitDiff"
+        );
+    }
+
+    #[test]
+    fn change_tracking_label_json_modes_irrelevant_under_binary_type() {
+        // Binary short-circuits before the modes are even inspected.
+        assert_eq!(
+            change_tracking_mode_label(
+                &ct_opts(vec![ChangeTrackingMode::GitDiff, ChangeTrackingMode::Json]),
+                Some("image/jpeg")
+            ),
+            "binary"
+        );
+    }
+
+    // ── normalized_host ──────────────────────────────────────────────────────
+
+    #[test]
+    fn normalized_host_lowercases_the_host() {
+        assert_eq!(
+            normalized_host("https://EXAMPLE.com/path"),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn normalized_host_strips_a_leading_www() {
+        assert_eq!(
+            normalized_host("https://www.example.com/"),
+            Some("example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn normalized_host_strips_only_one_leading_www() {
+        assert_eq!(
+            normalized_host("https://www.www.example.com/"),
+            Some("www.example.com".to_string())
+        );
+    }
+
+    #[test]
+    fn normalized_host_bracketed_ipv6() {
+        assert_eq!(
+            normalized_host("http://[::1]:8080/"),
+            Some("[::1]".to_string())
+        );
+    }
+
+    #[test]
+    fn normalized_host_none_for_unparseable_url() {
+        assert_eq!(normalized_host("not a url at all"), None);
+    }
+
+    #[test]
+    fn normalized_host_none_for_hostless_scheme() {
+        assert_eq!(normalized_host("mailto:foo@example.com"), None);
+    }
+
+    #[test]
+    fn normalized_host_preserves_trailing_dot() {
+        assert_eq!(
+            normalized_host("https://example.com./x"),
+            Some("example.com.".to_string())
+        );
+    }
+
+    // ── build_byok_llm_config ────────────────────────────────────────────────
+
+    #[test]
+    fn byok_config_none_without_an_api_key() {
+        let req = ScrapeRequest::default();
+        assert!(build_byok_llm_config(&req, None).is_none());
+        assert!(build_byok_llm_config(&req, Some(&LlmConfig::default())).is_none());
+    }
+
+    #[test]
+    fn byok_config_uses_request_key_over_defaults_when_no_server_cfg() {
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, None).expect("api key present");
+        assert_eq!(cfg.api_key, "sk-test");
+        assert_eq!(cfg.provider, LlmConfig::default().provider);
+        assert_eq!(cfg.model, LlmConfig::default().model);
+        assert_eq!(cfg.base_url, None);
+    }
+
+    #[test]
+    fn byok_config_inherits_non_credential_fields_from_server_config() {
+        let server = LlmConfig {
+            max_tokens: 9999,
+            max_concurrency: 42,
+            provider: "azure".to_string(),
+            ..LlmConfig::default()
+        };
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, Some(&server)).expect("api key present");
+        assert_eq!(
+            cfg.api_key, "sk-test",
+            "credential must come from the request"
+        );
+        assert_eq!(
+            cfg.max_tokens, 9999,
+            "non-credential fields inherit from server cfg"
+        );
+        assert_eq!(cfg.max_concurrency, 42);
+        assert_eq!(
+            cfg.provider, "azure",
+            "not overridden, so server's provider wins"
+        );
+    }
+
+    #[test]
+    fn byok_config_llm_provider_override_wins() {
+        let server = LlmConfig {
+            provider: "azure".to_string(),
+            ..LlmConfig::default()
+        };
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            llm_provider: Some("openai".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, Some(&server)).unwrap();
+        assert_eq!(cfg.provider, "openai");
+    }
+
+    #[test]
+    fn byok_config_llm_model_override_wins() {
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            llm_model: Some("gpt-5".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, None).unwrap();
+        assert_eq!(cfg.model, "gpt-5");
+    }
+
+    #[test]
+    fn byok_config_base_url_override_wins() {
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-test".to_string()),
+            base_url: Some("https://byok.example.com/v1".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, None).unwrap();
+        assert_eq!(cfg.base_url.as_deref(), Some("https://byok.example.com/v1"));
+    }
+
+    #[test]
+    fn byok_config_combines_all_overrides_with_retained_server_fields() {
+        let server = LlmConfig {
+            max_tokens: 500,
+            ..LlmConfig::default()
+        };
+        let req = ScrapeRequest {
+            llm_api_key: Some("sk-combo".to_string()),
+            llm_provider: Some("anthropic".to_string()),
+            llm_model: Some("claude".to_string()),
+            base_url: Some("https://combo.example.com".to_string()),
+            ..Default::default()
+        };
+        let cfg = build_byok_llm_config(&req, Some(&server)).unwrap();
+        assert_eq!(cfg.api_key, "sk-combo");
+        assert_eq!(cfg.provider, "anthropic");
+        assert_eq!(cfg.model, "claude");
+        assert_eq!(cfg.base_url.as_deref(), Some("https://combo.example.com"));
+        assert_eq!(cfg.max_tokens, 500, "server field not overridden stays");
+    }
+
+    // ── formats_include_json / formats_include_summary ──────────────────────
+
+    #[test]
+    fn formats_include_json_false_on_empty() {
+        assert!(!formats_include_json(&[]));
+    }
+
+    #[test]
+    fn formats_include_json_true_when_present() {
+        assert!(formats_include_json(&[OutputFormat::Json]));
+    }
+
+    #[test]
+    fn formats_include_summary_false_on_empty() {
+        assert!(!formats_include_summary(&[]));
+    }
+
+    #[test]
+    fn formats_include_summary_true_when_present() {
+        assert!(formats_include_summary(&[OutputFormat::Summary]));
+    }
+
+    #[test]
+    fn formats_include_json_and_summary_are_independent() {
+        let both = [
+            OutputFormat::Markdown,
+            OutputFormat::Json,
+            OutputFormat::Summary,
+        ];
+        assert!(formats_include_json(&both));
+        assert!(formats_include_summary(&both));
+        let markdown_only = [OutputFormat::Markdown];
+        assert!(!formats_include_json(&markdown_only));
+        assert!(!formats_include_summary(&markdown_only));
+    }
+
+    // ── detect_block_interstitial ────────────────────────────────────────────
+
+    #[test]
+    fn detect_interstitial_every_marker_trips_the_generic_message() {
+        let markers = [
+            "just a moment",
+            "attention required",
+            "cf-browser-verification",
+            "cf-challenge",
+            "captcha-delivery.com",
+            "datadome captcha",
+            "px-captcha",
+            "_px3=",
+            "_abck=",
+            "ak-challenge",
+        ];
+        for marker in markers {
+            let html = format!("<html><body>filler text {marker} more filler</body></html>");
+            assert_eq!(
+                detect_block_interstitial(&html),
+                Some("Blocked by anti-bot protection".to_string()),
+                "marker {marker} was not detected"
+            );
+        }
+    }
+
+    #[test]
+    fn detect_interstitial_is_case_insensitive() {
+        assert_eq!(
+            detect_block_interstitial("<html><body>JUST A MOMENT...</body></html>"),
+            Some("Blocked by anti-bot protection".to_string())
+        );
+        assert_eq!(
+            detect_block_interstitial("<html><body>Cf-Browser-Verification</body></html>"),
+            Some("Blocked by anti-bot protection".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_interstitial_none_on_ordinary_content() {
+        let html = "<html><body><article><h1>Weekly digest</h1><p>Nothing scary here, \
+            just a regular newsletter about gardening.</p></article></body></html>";
+        assert_eq!(detect_block_interstitial(html), None);
+    }
+
+    #[test]
+    fn detect_interstitial_skips_pages_over_50kb() {
+        // "Just a moment" is a real Cloudflare marker, but a 50KB+ page can't be
+        // a pure interstitial shell, so the size guard suppresses it.
+        let mut html = "<html><body>".to_string();
+        html.push_str(&"filler ".repeat(8000)); // > 50_000 bytes
+        html.push_str("just a moment</body></html>");
+        assert!(html.len() > 50_000);
+        assert_eq!(detect_block_interstitial(&html), None);
+    }
+
+    #[test]
+    fn detect_interstitial_boundary_at_exactly_50kb_still_scans() {
+        let filler = "a".repeat(50_000 - "just a moment".len());
+        let html = format!("{filler}just a moment");
+        assert_eq!(html.len(), 50_000, "fixture must land exactly on the guard");
+        assert_eq!(
+            detect_block_interstitial(&html),
+            Some("Blocked by anti-bot protection".to_string()),
+            "the guard is `> 50_000`, so exactly 50_000 bytes must still be scanned"
+        );
+    }
+
+    #[test]
+    fn detect_interstitial_boundary_at_50kb_plus_one_is_skipped() {
+        let filler = "a".repeat(50_001 - "just a moment".len());
+        let html = format!("{filler}just a moment");
+        assert_eq!(html.len(), 50_001);
+        assert_eq!(detect_block_interstitial(&html), None);
+    }
+
+    #[test]
+    fn detect_interstitial_multiple_markers_still_returns_the_generic_message() {
+        let html = "<html><body>just a moment, cf-browser-verification, _abck=xyz</body></html>";
+        assert_eq!(
+            detect_block_interstitial(html),
+            Some("Blocked by anti-bot protection".to_string())
+        );
+    }
+
+    #[test]
+    fn detect_interstitial_empty_string() {
+        assert_eq!(detect_block_interstitial(""), None);
+    }
+
+    // ── looks_like_parked_domain (direct) ────────────────────────────────────
+
+    #[test]
+    fn parked_domain_body_at_exactly_the_size_cap_is_still_checked() {
+        // Filler is spaces (not word characters) so it neither breaks the
+        // trailing `\b` after "sale" nor collides with the regex's left guard.
+        let filler = " ".repeat(PARKED_MAX_BODY_BYTES - "arym.com is for sale".len());
+        let md = format!("arym.com is for sale{filler}");
+        assert_eq!(md.len(), PARKED_MAX_BODY_BYTES);
+        assert!(looks_like_parked_domain(&md, "https://arym.com/", None));
+    }
+
+    #[test]
+    fn parked_domain_body_one_byte_over_the_cap_is_rejected() {
+        let filler = "x".repeat(PARKED_MAX_BODY_BYTES - "arym.com is for sale".len() + 1);
+        let md = format!("arym.com is for sale{filler}");
+        assert_eq!(md.len(), PARKED_MAX_BODY_BYTES + 1);
+        assert!(!looks_like_parked_domain(&md, "https://arym.com/", None));
+    }
+
+    #[test]
+    fn parked_domain_no_usable_host_never_matches() {
+        assert!(!looks_like_parked_domain(
+            "arym.com is for sale",
+            "not a url",
+            None
+        ));
+        assert!(!looks_like_parked_domain(
+            "arym.com is for sale",
+            "not a url",
+            Some("also not a url")
+        ));
+    }
+
+    #[test]
+    fn parked_domain_matches_on_final_url_when_requested_is_malformed() {
+        assert!(looks_like_parked_domain(
+            "parked-target.com is for sale",
+            "not a url",
+            Some("https://parked-target.com/")
+        ));
+    }
+
+    // ── redirect_is_material (additional) ────────────────────────────────────
+
+    #[test]
+    fn redirect_material_false_on_malformed_requested_url() {
+        assert!(!redirect_is_material("not a url", "https://example.com/"));
+    }
+
+    #[test]
+    fn redirect_material_false_on_malformed_final_url() {
+        assert!(!redirect_is_material(
+            "https://example.com/page",
+            "not a url"
+        ));
+    }
+
+    #[test]
+    fn redirect_material_false_when_both_urls_are_malformed() {
+        assert!(!redirect_is_material("not a url", "also not a url"));
+    }
+
+    #[test]
+    fn redirect_material_ignores_port_only_change() {
+        assert!(!redirect_is_material(
+            "https://example.com:8080/x",
+            "https://example.com:9090/x"
+        ));
+    }
+
+    #[test]
+    fn redirect_material_ignores_scheme_only_change() {
+        assert!(!redirect_is_material(
+            "http://example.com/x",
+            "https://example.com/x"
+        ));
+    }
+
+    #[test]
+    fn redirect_material_host_comparison_is_case_normalized() {
+        // `url::Url` lowercases the host on parse, so mixed-case input on
+        // either side must still compare equal.
+        assert!(!redirect_is_material(
+            "https://Example.COM/x",
+            "https://example.com/x"
+        ));
+    }
+
+    #[test]
+    fn redirect_material_subdomain_change_counts_as_a_host_change() {
+        assert!(redirect_is_material(
+            "https://www.example.com/x",
+            "https://example.com/x"
+        ));
+    }
+
+    #[test]
+    fn redirect_material_deep_path_collapsing_to_root_with_trailing_slash() {
+        assert!(redirect_is_material(
+            "https://example.com/a/b/c",
+            "https://example.com/"
+        ));
+        // Root-to-root (both empty after trim) is not material.
+        assert!(!redirect_is_material(
+            "https://example.com/",
+            "https://example.com"
+        ));
+    }
+
+    // ── is_cdn_origin_error (additional) ─────────────────────────────────────
+
+    #[test]
+    fn cdn_origin_error_far_outside_the_range() {
+        assert!(!is_cdn_origin_error(0));
+        assert!(!is_cdn_origin_error(u16::MAX));
+    }
+
+    // ── is_empty_truncated_render (additional) ───────────────────────────────
+
+    #[test]
+    fn empty_truncated_render_true_when_markdown_is_one_of_several_formats() {
+        let formats = [
+            OutputFormat::Markdown,
+            OutputFormat::RawHtml,
+            OutputFormat::Links,
+        ];
+        assert!(is_empty_truncated_render(true, &formats, None));
+    }
+
+    #[test]
+    fn empty_truncated_render_false_when_markdown_was_never_requested() {
+        let formats = [OutputFormat::Json, OutputFormat::Links];
+        assert!(!is_empty_truncated_render(true, &formats, None));
+    }
+
+    #[test]
+    fn empty_truncated_render_true_on_empty_string_markdown() {
+        let formats = [OutputFormat::Markdown];
+        assert!(is_empty_truncated_render(true, &formats, Some("")));
+    }
+
+    #[test]
+    fn empty_truncated_render_false_on_a_single_meaningful_character() {
+        let formats = [OutputFormat::Markdown];
+        assert!(!is_empty_truncated_render(true, &formats, Some("x")));
+    }
+
+    // ── escalate_for_quality (additional) ────────────────────────────────────
+
+    #[test]
+    fn escalate_for_quality_false_exactly_at_the_5000_byte_boundary() {
+        let html = "x".repeat(5000);
+        assert!(!escalate_for_quality(
+            false,
+            true,
+            200,
+            &html,
+            Some("text/html")
+        ));
+    }
+
+    #[test]
+    fn escalate_for_quality_true_one_byte_past_the_boundary() {
+        let html = "x".repeat(5001);
+        assert!(escalate_for_quality(
+            false,
+            true,
+            200,
+            &html,
+            Some("text/html")
+        ));
+    }
+
+    #[test]
+    fn escalate_for_quality_false_when_quality_is_not_low() {
+        let html = "x".repeat(6000);
+        assert!(!escalate_for_quality(false, false, 200, &html, None));
+    }
+
+    #[test]
+    fn escalate_for_quality_status_is_irrelevant_for_non_json() {
+        let html = "x".repeat(6000);
+        for status in [200, 403, 429, 500] {
+            assert!(escalate_for_quality(
+                false,
+                true,
+                status,
+                &html,
+                Some("text/plain")
+            ));
+        }
+    }
+
+    // ── derive_target_warning (additional) ───────────────────────────────────
+
+    #[test]
+    fn warning_detects_datadome_perimeterx_and_akamai_markers() {
+        let cases = [
+            "<html><body><script src=\"https://captcha-delivery.com/c.js\"></script></body></html>",
+            "<html><body><div class=\"px-captcha\">verify</div></body></html>",
+            "<html><body>set-cookie: _abck=1234abcd</body></html>",
+        ];
+        for html in cases {
+            let warning = derive_target_warning(&sample_fetch(200, html));
+            assert_eq!(
+                warning.as_deref(),
+                Some("Blocked by anti-bot protection"),
+                "{html}"
+            );
+        }
+    }
+
+    #[test]
+    fn warning_prefers_fetch_warning_over_status_text_when_no_block_present() {
+        let mut fetch = sample_fetch(500, "<html><body>ordinary error page</body></html>");
+        fetch.warning = Some("upstream connection reset".to_string());
+        assert_eq!(
+            derive_target_warning(&fetch).as_deref(),
+            Some("upstream connection reset")
+        );
+    }
+
+    #[test]
+    fn warning_none_on_a_clean_200_with_no_signals() {
+        let fetch = sample_fetch(200, "<html><body>hello world</body></html>");
+        assert_eq!(derive_target_warning(&fetch), None);
+    }
+
+    #[test]
+    fn warning_status_text_covers_every_mapped_code() {
+        for (code, text) in [
+            (401u16, "Unauthorized"),
+            (404, "Not Found"),
+            (405, "Method Not Allowed"),
+            (429, "Too Many Requests"),
+            (500, "Internal Server Error"),
+            (502, "Bad Gateway"),
+            (503, "Service Unavailable"),
+        ] {
+            let warning =
+                derive_target_warning(&sample_fetch(code, "<html><body>plain</body></html>"));
+            assert_eq!(warning, Some(format!("Target returned {code} {text}")));
+        }
+    }
+
+    #[test]
+    fn warning_falls_back_to_generic_error_text_for_unmapped_status() {
+        let warning = derive_target_warning(&sample_fetch(599, "<html><body>plain</body></html>"));
+        assert_eq!(warning.as_deref(), Some("Target returned 599 Error"));
+    }
+
+    // ── classify_block (additional vendor arms) ──────────────────────────────
+
+    #[test]
+    fn classify_block_perimeterx_marker() {
+        let html = "<html><body><script>window._pxAppId = 'PXabc123';</script></body></html>";
+        let b = classify_block(
+            403,
+            Some("text/html"),
+            html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("PerimeterX must be flagged");
+        assert_eq!(b.vendor, "perimeterx");
+    }
+
+    #[test]
+    fn classify_block_akamai_marker() {
+        let html =
+            "<html><body>Pardon Our Interruption while we verify you are human</body></html>";
+        let b = classify_block(
+            403,
+            Some("text/html"),
+            html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("Akamai must be flagged");
+        assert_eq!(b.vendor, "akamai");
+    }
+
+    #[test]
+    fn classify_block_kasada_marker() {
+        let html = "<html><body><script>KPSDK.scriptStart = KPSDK.now();</script></body></html>";
+        let b = classify_block(
+            403,
+            Some("text/html"),
+            html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("Kasada must be flagged");
+        assert_eq!(b.vendor, "kasada");
+    }
+
+    #[test]
+    fn classify_block_sucuri_marker() {
+        let html = "<html><body>Sucuri WebSite Firewall blocked this request</body></html>";
+        let b = classify_block(
+            403,
+            Some("text/html"),
+            html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("Sucuri must be flagged");
+        assert_eq!(b.vendor, "sucuri");
+    }
+
+    #[test]
+    fn classify_block_rate_limited_on_status_429() {
+        let b = classify_block(
+            429,
+            Some("text/html"),
+            "<html><body>slow down</body></html>",
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("429 must always be flagged as rate limited");
+        assert_eq!(b.vendor, "rate_limited");
+    }
+
+    #[test]
+    fn classify_block_generic_access_denied_on_403() {
+        let html = "Access Denied. ".repeat(10); // > EMPTY_CONTENT_THRESHOLD, tier2-eligible
+        let b = classify_block(
+            403,
+            Some("text/html"),
+            &html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("Access Denied must be flagged");
+        assert_eq!(b.vendor, "generic_block");
+    }
+
+    #[test]
+    fn classify_block_structural_failure_on_missing_body_tag() {
+        let b = classify_block(
+            200,
+            Some("text/html"),
+            "<html><head><title>empty shell</title></head></html>",
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        )
+        .expect("a body-less shell must be flagged");
+        assert_eq!(b.vendor, "structural_failure");
+    }
+
+    #[test]
+    fn classify_block_cf_strong_markers_each_trip_independently() {
+        for marker in [
+            "cf-challenge-running",
+            "cf-browser-verification",
+            "__cf_chl_managed_tk__",
+        ] {
+            let html = format!("<html><body><script>{marker}</script></body></html>");
+            let b = classify_block(
+                200,
+                Some("text/html"),
+                &html,
+                None,
+                false,
+                THRESH,
+                "https://example.com/",
+                None,
+            )
+            .unwrap_or_else(|| panic!("{marker} must be flagged"));
+            assert_eq!(b.vendor, "cloudflare", "{marker}");
+        }
+    }
+
+    #[test]
+    fn classify_block_cloudflare_arm_wins_over_parked_domain_wording() {
+        // CF_STRONG_MARKERS is checked before the parked-domain regex, so a
+        // page that is BOTH a live CF challenge and happens to name a domain
+        // "for sale" must classify as the challenge, not the parking page.
+        let html = r#"<html><body><script>window._cf_chl_opt={}</script></body></html>"#;
+        let md = "arym.com is for sale";
+        let b = classify_block(
+            200,
+            Some("text/html"),
+            html,
+            Some(md),
+            false,
+            THRESH,
+            "https://arym.com/",
+            None,
+        )
+        .expect("must be flagged");
+        assert_eq!(b.vendor, "cloudflare");
+    }
+
+    #[test]
+    fn classify_block_threshold_zero_short_circuits_before_the_generic_classifier() {
+        // With threshold 0, ANY non-negative markdown length clears the guard,
+        // so a body-less shell that would otherwise be a structural failure is
+        // never even handed to `crw_extract::antibot::classify`.
+        assert!(
+            classify_block(
+                200,
+                Some("text/html"),
+                "<html><head></head></html>",
+                Some(""),
+                false,
+                0,
+                "https://example.com/",
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn classify_block_pdf_match_is_case_sensitive() {
+        // `content_type.contains("pdf")` is case-sensitive, so an uppercase
+        // media type does NOT take the early PDF exemption. Proven via the
+        // CF_STRONG_MARKERS arm specifically, because it (unlike the generic
+        // antibot classifier further down) never consults content_type at
+        // all, so it isolates just the PDF-exemption guard being skipped.
+        let html = r#"<html><body><script>window._cf_chl_opt={}</script></body></html>"#;
+        let b = classify_block(
+            200,
+            Some("APPLICATION/PDF"),
+            html,
+            None,
+            false,
+            THRESH,
+            "https://example.com/",
+            None,
+        );
+        assert!(
+            b.is_some(),
+            "uppercase PDF content-type must not hit the (case-sensitive) PDF skip"
+        );
+    }
+
+    // ── resolve_request_proxy ────────────────────────────────────────────────
+
+    fn plain_renderer() -> FallbackRenderer {
+        FallbackRenderer::new(
+            &RendererConfig::default(),
+            "crw-test",
+            None,
+            &StealthConfig::default(),
+        )
+        .expect("hermetic renderer construction must not fail")
+    }
+
+    fn proxy_req(url: &str) -> ScrapeRequest {
+        ScrapeRequest {
+            url: url.to_string(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_none_when_nothing_configured() {
+        let renderer = plain_renderer();
+        let req = proxy_req("https://example.com/");
+        let resolved = resolve_request_proxy(&req, &renderer).expect("must not error");
+        assert!(resolved.is_none());
+    }
+
+    #[test]
+    fn resolve_proxy_single_valid_proxy_is_used() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("http://user:pass@proxy.example.com:8080".to_string()),
+            ..proxy_req("https://example.com/")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer)
+            .expect("must not error")
+            .expect("a proxy was configured");
+        assert_eq!(resolved.raw(), "http://user:pass@proxy.example.com:8080");
+    }
+
+    #[test]
+    fn resolve_proxy_malformed_url_is_invalid_request() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("not a proxy url".to_string()),
+            ..proxy_req("https://example.com/")
+        };
+        match resolve_request_proxy(&req, &renderer) {
+            Err(crw_core::error::CrwError::InvalidRequest(_)) => {}
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_unsupported_scheme_is_invalid_request() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("ftp://proxy.example.com:21".to_string()),
+            ..proxy_req("https://example.com/")
+        };
+        match resolve_request_proxy(&req, &renderer) {
+            Err(crw_core::error::CrwError::InvalidRequest(_)) => {}
+            other => panic!("expected InvalidRequest for ftp scheme, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_socks5h_scheme_is_accepted() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("socks5h://proxy.example.com:1080".to_string()),
+            ..proxy_req("https://example.com/")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer).unwrap();
+        assert!(resolved.is_some());
+    }
+
+    #[test]
+    fn resolve_proxy_blank_string_falls_back_to_renderer_default() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("   ".to_string()),
+            ..proxy_req("https://example.com/")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer).expect("must not error");
+        assert!(
+            resolved.is_none(),
+            "a blank proxy must not be treated as BYOP"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_list_takes_precedence_over_single_proxy() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("http://single.example.com:8080".to_string()),
+            proxy_list: vec![
+                "http://list-a.example.com:8080".to_string(),
+                "http://list-b.example.com:8080".to_string(),
+            ],
+            ..proxy_req("https://example.com/")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer).unwrap().unwrap();
+        assert_ne!(resolved.raw(), "http://single.example.com:8080");
+        assert!(
+            resolved.raw() == "http://list-a.example.com:8080"
+                || resolved.raw() == "http://list-b.example.com:8080"
+        );
+    }
+
+    #[test]
+    fn resolve_proxy_list_with_one_malformed_entry_errors() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy_list: vec![
+                "http://good.example.com:8080".to_string(),
+                "not a proxy".to_string(),
+            ],
+            ..proxy_req("https://example.com/")
+        };
+        match resolve_request_proxy(&req, &renderer) {
+            Err(crw_core::error::CrwError::InvalidRequest(_)) => {}
+            other => panic!("expected InvalidRequest, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolve_proxy_round_robin_picks_the_only_entry_in_a_singleton_pool() {
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy_list: vec!["http://only.example.com:8080".to_string()],
+            proxy_rotation: Some(crw_core::ProxyRotation::RoundRobin),
+            ..proxy_req("https://example.com/")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer).unwrap().unwrap();
+        assert_eq!(resolved.raw(), "http://only.example.com:8080");
+    }
+
+    #[test]
+    fn resolve_proxy_survives_an_unparseable_request_url() {
+        // `req.url` feeds only the sticky-per-host key derivation, which
+        // degrades to `None` on a parse failure — it must not abort proxy
+        // resolution.
+        let renderer = plain_renderer();
+        let req = ScrapeRequest {
+            proxy: Some("http://proxy.example.com:8080".to_string()),
+            ..proxy_req("not a url at all")
+        };
+        let resolved = resolve_request_proxy(&req, &renderer).unwrap();
+        assert!(resolved.is_some());
     }
 }

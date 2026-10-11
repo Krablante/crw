@@ -7,8 +7,9 @@ import json
 import os
 import subprocess
 import time
+from collections.abc import Iterable
 from typing import Any, cast
-from urllib.parse import quote, urlencode
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from crw._binary import ensure_binary
 from crw.exceptions import CrwApiError, CrwError, CrwExtractCancelledError, CrwTimeoutError
@@ -20,7 +21,7 @@ _REQUEST_ID = 0
 # talks to the managed cloud. These mirror the CLI onboarding (setup/cloud.rs).
 CLOUD_API_URL = "https://api.fastcrw.com"
 DASHBOARD_URL = "https://fastcrw.com/dashboard"
-DOCS_URL = "https://us.github.io/crw"
+DOCS_URL = "https://docs.fastcrw.com"
 
 _SIGNUP_NUDGE = (
     "No CRW API key found. CRW uses the managed cloud ({cloud}) by default.\n"
@@ -45,6 +46,20 @@ def _next_id() -> int:
     global _REQUEST_ID
     _REQUEST_ID += 1
     return _REQUEST_ID
+
+
+def _page_path(base_path: str, next_url: str) -> str:
+    """Next page request, rebuilt from OUR base path + the cursor's skip/limit.
+
+    The server's `next` is an absolute URL built from its own public origin/prefix
+    (e.g. `https://host/api/v2/batch/scrape/{id}?skip=100`). Reusing that path
+    verbatim double-prefixes when the configured `api_url` already carries a path
+    (`.../api`), and trusts a host that may not match `api_url`. We only borrow the
+    cursor position (`skip`/`limit`) and re-issue against our own path.
+    """
+    q = parse_qs(urlsplit(next_url).query)
+    params = [f"{k}={q[k][0]}" for k in ("skip", "limit") if q.get(k)]
+    return base_path + ("?" + "&".join(params) if params else "")
 
 
 def _read_json_response(req: Any) -> dict:
@@ -108,6 +123,77 @@ class SearchResults(list):
     answer: str | None = None
     citations: list | None = None
     llm_usage: dict | None = None
+
+
+class MapLinks(list[str]):
+    """The discovered URLs, with the site's sitemap URLs hanging off them.
+
+    `sitemaps` rides BESIDE `links` in the engine's map response and returning
+    only `links` dropped it. Subclassing `list` keeps every existing caller
+    working (`for u in urls`, indexing, len, `== [...]`) while `urls.sitemaps`
+    becomes reachable.
+
+    Set per instance, never as a class default, so no two results share one list
+    and it is always a list even against an engine old enough not to send the
+    field. It does not survive a transform that builds a new list: slicing, `+`,
+    `sorted()`, `.copy()`, `list(x)`. `copy.copy`, `copy.deepcopy` and `pickle`
+    keep it.
+
+    In local (subprocess) mode the MCP layer caps both lists at its map limit,
+    so a site with a very deep sitemap index reports fewer entries there than
+    over HTTP.
+    """
+
+    def __init__(
+        self,
+        links: Iterable[str] = (),
+        sitemaps: Iterable[str] | None = None,
+    ) -> None:
+        super().__init__(links)
+        self.sitemaps: list[str] = list(sitemaps or [])
+
+
+# Variables that switch `crw-mcp` from embedded to proxy mode. Both are verified
+# against the shipped binary: `CRW_API_URL` is bound by its CLI, and
+# `CRW_CLIENT__API_URL` reaches the same setting through the config layer.
+_PROXY_MODE_ENV_VARS = ("CRW_API_URL", "CRW_CLIENT__API_URL")
+
+
+def _local_child_env() -> dict[str, str]:
+    """Environment for the `crw-mcp` subprocess in CRW_LOCAL mode.
+
+    The child inherits our environment, so either variable above left in the
+    shell silently turned "run the local engine" into "call the cloud": every
+    tool then answered with the REST envelope instead of the flat payload, and
+    the call was billed. CRW_LOCAL means local, so the child does not get them.
+
+    This cannot close every route: `crw-mcp` also reads `client.api_url` from
+    `~/.config/crw/config.toml`, and it has no flag to force embedded mode. That
+    is why `map()` still handles the envelope shape in `_map_payload`.
+
+    Windows needs no case folding here: `os.environ` upper-cases its keys there.
+    """
+    return {k: v for k, v in os.environ.items() if k not in _PROXY_MODE_ENV_VARS}
+
+
+def _map_payload(result: dict[str, Any]) -> dict[str, Any]:
+    """Pick `crw_map`'s payload out of whichever shape the local `crw-mcp` sent.
+
+    It answers flat (`{success, links, sitemaps}`) when it runs embedded and
+    with the REST envelope (`{success, data: {...}}`) when it proxies. It
+    proxies whenever `CRW_API_URL` is set, which the subprocess inherits from
+    us even though CRW_LOCAL mode never reads that variable itself. Without
+    this, `links` came back empty in that state.
+
+    Probe `data.links` rather than a bare `data`, so a flat response that grows
+    some unrelated top-level `data` later cannot make us unwrap into it, and a
+    gateway answering `{"data": null}` cannot raise. Same discriminator the
+    engine's own MCP bounds use.
+    """
+    envelope = result.get("data")
+    if isinstance(envelope, dict) and "links" in envelope:
+        return envelope
+    return result
 
 
 class CrwClient:
@@ -251,21 +337,29 @@ class CrwClient:
         max_depth: int = 2,
         use_sitemap: bool = True,
         **kwargs: Any,
-    ) -> list[str]:
+    ) -> MapLinks:
         """Discover URLs on a website.
 
         Returns:
-            List of discovered URLs.
+            The discovered URLs as a list, carrying the site's sitemap URLs on
+            its ``sitemaps`` attribute.
         """
         args: dict[str, Any] = {"url": url, "maxDepth": max_depth, "useSitemap": use_sitemap}
         args.update(kwargs)
 
         if self._api_url:
             data = self._http_post("/v1/map", args)
-            return data.get("links", [])
-
-        result = self._tool_call("crw_map", args)
-        return result.get("links", [])
+        else:
+            data = _map_payload(self._tool_call("crw_map", args))
+        # Guard the shapes so a self-hosted server or gateway answering
+        # `{"links": null}` yields an empty list in both SDKs, rather than
+        # raising here and returning [] in TypeScript.
+        links = data.get("links")
+        sitemaps = data.get("sitemaps")
+        return MapLinks(
+            links if isinstance(links, list) else [],
+            sitemaps if isinstance(sitemaps, list) else [],
+        )
 
     def search(
         self,
@@ -616,18 +710,48 @@ class CrwClient:
             raise CrwError(f"Batch scrape did not return job ID: {start}")
 
         deadline = time.monotonic() + timeout
+        status_path = f"/v2/batch/scrape/{job_id}"
+
+        # Poll the first page until the job reaches a terminal state.
         while True:
             if time.monotonic() > deadline:
                 raise CrwTimeoutError(f"Batch scrape {job_id} timed out after {timeout}s")
             status_result = self._http_request(
-                "GET", f"/v2/batch/scrape/{job_id}", raw=True, check_success=False
+                "GET", status_path, raw=True, check_success=False
             )
             status = status_result.get("status")
             if status == "completed":
-                return status_result.get("data", [])
+                break
             if status == "failed":
                 raise CrwError(f"Batch scrape failed: {status_result.get('error', 'unknown')}")
+            if status == "cancelled":
+                # Terminal: a cancelled job never completes, so returning here
+                # instead of looping avoids hanging until `timeout`.
+                raise CrwError(f"Batch scrape {job_id} was cancelled")
             time.sleep(poll_interval)
+
+        # Page through the full result set. The batch status returns at most ~100
+        # documents per page and sets `next` to the cursor for the following page
+        # (null on the last). Returning only page 1 silently truncated any batch
+        # larger than one page.
+        # `.get("data") or []`, not `.get("data", [])`: a page may carry
+        # `"data": null`, and `list(None)` would raise instead of yielding [].
+        docs: list[dict] = list(status_result.get("data") or [])
+        next_url = status_result.get("next")
+        # Seed with page 1's path: a `next` that rebuilds to it (skip=0, or no
+        # cursor at all) is a repeat, not a new page — stop rather than re-append.
+        seen: set[str] = {status_path}
+        while next_url:
+            page_path = _page_path(status_path, next_url)
+            if page_path in seen:  # repeating/empty cursor; nothing new to fetch
+                break
+            if time.monotonic() > deadline:
+                raise CrwTimeoutError(f"Batch scrape {job_id} timed out after {timeout}s")
+            seen.add(page_path)
+            page = self._http_request("GET", page_path, raw=True, check_success=False)
+            docs.extend(page.get("data") or [])
+            next_url = page.get("next")
+        return docs
 
     def capabilities(self) -> dict:
         """Return what this engine instance supports (HTTP mode only).
@@ -708,6 +832,7 @@ class CrwClient:
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 text=True,
+                env=_local_child_env(),
             )
         return self._process
 
@@ -756,6 +881,8 @@ class CrwClient:
                 return result.get("data", [])
             if status == "failed":
                 raise CrwError(f"Crawl failed: {result.get('error', 'unknown')}")
+            if status == "cancelled":
+                raise CrwError(f"Crawl {job_id} was cancelled")
 
             time.sleep(poll_interval)
 
@@ -788,7 +915,12 @@ class CrwClient:
             raise CrwApiError(result.get("error", "API error"))
         if raw:
             return result
-        return result.get("data", result)
+        # `.get("data", result)` only covers a MISSING key. A gateway in front
+        # of the engine can answer `{"success": true, "data": null}`, and that
+        # returned None, so the caller raised AttributeError instead of the
+        # empty result TypeScript gives for the same bytes.
+        data = result.get("data")
+        return result if data is None else data
 
     def _http_multipart(self, path: str, body: bytes, content_type: str) -> dict:
         import urllib.request
@@ -830,5 +962,7 @@ class CrwClient:
                 return status_result.get("data", [])
             if status == "failed":
                 raise CrwError(f"Crawl failed: {status_result.get('error', 'unknown')}")
+            if status == "cancelled":
+                raise CrwError(f"Crawl {job_id} was cancelled")
 
             time.sleep(poll_interval)

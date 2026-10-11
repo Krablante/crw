@@ -2,7 +2,9 @@
 
 ## Cloud (no installation needed)
 
-Sign up at [fastcrw.com](https://fastcrw.com) and start using the API immediately.
+Skip installation and get a free API key for fastCRW Cloud, or install the self-hosted engine as a single binary, Docker container, or Homebrew formula.
+
+Sign up at [fastcrw.com/register](https://fastcrw.com/register?ref=docs-installation-inline) and start using the API immediately.
 Native `/v1` endpoints for new CRW integrations, with `/firecrawl/v2` compatibility available for Firecrawl migrations.
 
 ```bash
@@ -11,6 +13,11 @@ curl -X POST https://api.fastcrw.com/v1/scrape \
   -H "Content-Type: application/json" \
   -d '{"url": "https://example.com"}'
 ```
+
+:::note
+500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-installation-inline" target="_blank" rel="noopener">Get your API key</a>
+:::
 
 ## One-Line Install (Recommended)
 
@@ -38,15 +45,15 @@ Supported platforms: macOS (Intel & Apple Silicon), Linux (x64 & ARM64), Windows
 ## Homebrew (macOS & Linux)
 
 ```bash
-brew install us/crw/crw
+brew install fastcrw/crw/crw
 ```
 
 The tap is added automatically by the fully-qualified name, so no `brew tap` step is needed.
 The REST API server and the MCP server are separate formulae:
 
 ```bash
-brew install us/crw/crw-server   # REST API server
-brew install us/crw/crw-mcp      # MCP server
+brew install fastcrw/crw/crw-server   # REST API server
+brew install fastcrw/crw/crw-mcp      # MCP server
 ```
 
 Upgrade with `brew upgrade crw`.
@@ -89,7 +96,7 @@ cargo install crw-server
 ## From source
 
 ```bash
-git clone https://github.com/us/crw.git
+git clone https://github.com/fastcrw/crw.git
 cd crw
 
 # CLI tool (no server, no setup)
@@ -110,13 +117,13 @@ cargo build --profile release-small --no-default-features -p crw-mcp
 
 Binaries are placed in `target/release/` (or `target/release-small/` for the lean build).
 
-The lean build (`--no-default-features`) omits the `embedded` cargo feature that gates the headless browser engine. Use it when you want a minimal proxy-only binary that forwards requests to a remote CRW server or fastcrw.com.
+The lean build (`--no-default-features`) omits the `embedded` cargo feature that gates the headless browser engine. Use it when you want a minimal proxy-only binary that forwards requests to a remote CRW server or fastcrw.com. It cannot serve a local run, so it exits with an error rather than falling back to the network if `CRW_LOCAL` is truthy in its environment.
 
 ## Docker
 
 ```bash
 # Pre-built image
-docker run -p 3000:3000 ghcr.io/us/crw:latest
+docker run -p 3000:3000 ghcr.io/fastcrw/crw:latest
 
 # With docker-compose (includes LightPanda sidecar)
 docker compose up

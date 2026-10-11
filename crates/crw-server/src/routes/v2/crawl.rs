@@ -8,12 +8,14 @@ use axum::extract::{Path, Query, State};
 use axum::http::HeaderMap;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::HashMap;
 use uuid::Uuid;
 
 use crw_core::error::CrwError;
 use crw_core::types::{CrawlRequest, CrawlStatus, OutputFormat, RequestedRenderer};
 
 use super::adapters::{DEFAULT_PAGE_LIMIT, V2CrawlStatus, build_crawl_status};
+use super::error::V2Error;
 use super::formats::{FormatSpec, decompose};
 use crate::error::AppError;
 use crate::state::{AppState, validate_crawl_renderer};
@@ -75,6 +77,7 @@ pub struct PageQuery {
 /// Internal projection of a v2 `scrapeOptions` object.
 pub(crate) struct ScrapeOpts {
     pub formats: Vec<OutputFormat>,
+    pub headers: HashMap<String, String>,
     pub json_schema: Option<Value>,
     pub only_main_content: bool,
     pub wait_for: Option<u64>,
@@ -85,6 +88,7 @@ pub(crate) struct ScrapeOpts {
 pub(crate) fn scrape_opts_to_internal(opts: &Option<Value>) -> Result<ScrapeOpts, CrwError> {
     let mut out = ScrapeOpts {
         formats: vec![OutputFormat::Markdown],
+        headers: HashMap::new(),
         json_schema: None,
         only_main_content: true,
         wait_for: None,
@@ -98,6 +102,19 @@ pub(crate) fn scrape_opts_to_internal(opts: &Option<Value>) -> Result<ScrapeOpts
             let d = decompose(&specs).map_err(CrwError::InvalidRequest)?;
             out.formats = d.formats;
             out.json_schema = d.json_schema;
+        }
+        // Firecrawl carries per-page request headers here, and `/v2/scrape`
+        // already honours its own `headers`. Dropping them on the crawl path
+        // would be the same silent-ignore failure as #346, so a non-object (or
+        // a non-string value) is an error rather than a quiet no-op.
+        if let Some(h) = m.get("headers")
+            && !h.is_null()
+        {
+            out.headers = serde_json::from_value(h.clone()).map_err(|e| {
+                CrwError::InvalidRequest(format!(
+                    "scrapeOptions.headers must be an object of strings: {e}"
+                ))
+            })?;
         }
         if let Some(b) = m.get("onlyMainContent").and_then(Value::as_bool) {
             out.only_main_content = b;
@@ -129,7 +146,7 @@ pub async fn start_crawl(
     State(state): State<AppState>,
     headers: HeaderMap,
     body: Result<Json<V2CrawlRequest>, JsonRejection>,
-) -> Result<Json<V2CrawlStartResponse>, AppError> {
+) -> Result<Json<V2CrawlStartResponse>, V2Error> {
     let Json(v2) = body.map_err(AppError::from)?;
     let parsed_url = url::Url::parse(&v2.url)
         .map_err(|e| CrwError::InvalidRequest(format!("Invalid URL: {e}")))?;
@@ -151,6 +168,7 @@ pub async fn start_crawl(
         country: v2.country,
         proxy_list: v2.proxy_list,
         proxy_rotation: v2.proxy_rotation,
+        headers: opts.headers,
     };
     validate_crawl_renderer(&req, &state)?;
 
@@ -168,7 +186,7 @@ pub async fn get_crawl(
     headers: HeaderMap,
     Path(id): Path<Uuid>,
     Query(page): Query<PageQuery>,
-) -> Result<Json<V2CrawlStatus>, AppError> {
+) -> Result<Json<V2CrawlStatus>, V2Error> {
     let (snapshot, created_at) = {
         let jobs = state.crawl_jobs.read().await;
         let job = jobs
@@ -196,7 +214,7 @@ pub async fn get_crawl(
 pub async fn cancel_crawl(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, V2Error> {
     let mut jobs = state.crawl_jobs.write().await;
     let job = jobs
         .get_mut(&id)
@@ -206,7 +224,7 @@ pub async fn cancel_crawl(
         status,
         CrawlStatus::Completed | CrawlStatus::Failed | CrawlStatus::Cancelled
     ) {
-        return Err(AppError(CrwError::InvalidRequest(
+        return Err(V2Error(CrwError::InvalidRequest(
             "Crawl job already finished".into(),
         )));
     }
@@ -224,7 +242,7 @@ pub async fn cancel_crawl(
 }
 
 /// `GET /v2/crawl/active` (Tier-3) — list still-running job ids.
-pub async fn active(State(state): State<AppState>) -> Result<Json<Value>, AppError> {
+pub async fn active(State(state): State<AppState>) -> Result<Json<Value>, V2Error> {
     let jobs = state.crawl_jobs.read().await;
     let ids: Vec<String> = jobs
         .iter()
@@ -238,16 +256,47 @@ pub async fn active(State(state): State<AppState>) -> Result<Json<Value>, AppErr
 pub async fn get_errors(
     State(state): State<AppState>,
     Path(id): Path<Uuid>,
-) -> Result<Json<Value>, AppError> {
+) -> Result<Json<Value>, V2Error> {
     let jobs = state.crawl_jobs.read().await;
     let job = jobs
         .get(&id)
         .ok_or_else(|| CrwError::NotFound(format!("Crawl job {id} not found")))?;
-    let err = job.rx.borrow().error.clone();
-    let errors: Vec<Value> = err
-        .into_iter()
+    // Job-level failure first (the whole job died), then the per-URL ones. A URL
+    // the engine could not turn into a document is retained as a placeholder
+    // carrying `block` and no body, and `V2Document` has no field to show the
+    // block, so without this it would reach the caller as an empty document
+    // with nothing to explain it while this route, the one documented to carry
+    // these, said there were no errors at all. An origin error page that was
+    // kept readable is a delivered document, not an error: listing it here too
+    // would make a caller retry a URL it already holds.
+    //
+    // Each entry gets its own id, the way Firecrawl keys errors per scrape
+    // rather than per job, so a caller keying them into a map keeps them all.
+    // The id is the job id plus the document's position, so it is stable
+    // across polls and a caller deduplicating by id sees each failure once.
+    let guard = job.rx.borrow();
+    let mut errors: Vec<Value> = guard
+        .error
+        .iter()
         .map(|e| serde_json::json!({ "id": id.to_string(), "error": e }))
         .collect();
+    errors.extend(
+        guard
+            .data
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| !d.has_body())
+            .filter_map(|(index, d)| {
+                d.block.as_ref().map(|b| {
+                    serde_json::json!({
+                        "id": format!("{id}-{index}"),
+                        "url": d.metadata.source_url,
+                        "error": b.reason,
+                    })
+                })
+            }),
+    );
+    drop(guard);
     Ok(Json(
         serde_json::json!({ "success": true, "errors": errors, "robotsBlocked": [] }),
     ))
@@ -256,6 +305,50 @@ pub async fn get_errors(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A batch URL the engine could not turn into a document is retained with a
+    /// `block`, but `V2Document` has no field that can show it, so on this
+    /// surface it is otherwise an empty document with nothing to explain it.
+    /// This route is the one documented to carry those failures, so it has to.
+    #[tokio::test]
+    async fn get_errors_reports_the_per_url_failures_of_a_batch() {
+        let config: crw_core::config::AppConfig = toml::from_str("").unwrap();
+        let state = AppState::new(config).unwrap();
+        // `actions` is rejected per URL inside the scrape, which is the shortest
+        // deterministic way to make one URL fail without touching the network.
+        let template = crw_core::types::ScrapeRequest {
+            actions: Some(serde_json::json!([])),
+            ..Default::default()
+        };
+        let url = "https://example.com/error";
+        let id = state
+            .start_batch_job(vec![url.to_string()], template, None)
+            .await;
+
+        let mut settled = false;
+        for _ in 0..100 {
+            tokio::task::yield_now().await;
+            let jobs = state.crawl_jobs.read().await;
+            if jobs.get(&id).unwrap().rx.borrow().status != CrawlStatus::InProgress {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled, "batch job did not settle");
+
+        let Ok(Json(body)) = get_errors(State(state.clone()), Path(id)).await else {
+            panic!("errors route should succeed for an existing job");
+        };
+        let errors = body["errors"].as_array().expect("errors array");
+        assert_eq!(errors.len(), 1, "got: {body}");
+        assert_eq!(errors[0]["url"], url, "got: {body}");
+        assert!(
+            errors[0]["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("actions")),
+            "got: {body}"
+        );
+    }
 
     /// Regression for #346. `scrapeOptions` is parsed key-by-key out of a raw
     /// `Value`, so a key nobody reads is silently dropped; `renderJs` was such a
@@ -279,13 +372,52 @@ mod tests {
         // "No scrapeOptions at all", "scrapeOptions without renderJs" and an
         // explicit null must all stay None so the server's render_js_default
         // still applies.
-        assert_eq!(scrape_opts_to_internal(&None).unwrap().render_js, None);
         for opts in [
             serde_json::json!({ "onlyMainContent": false }),
             serde_json::json!({ "renderJs": null }),
         ] {
             let parsed = scrape_opts_to_internal(&Some(opts.clone())).unwrap();
             assert_eq!(parsed.render_js, None, "{opts}");
+        }
+        assert_eq!(scrape_opts_to_internal(&None).unwrap().render_js, None);
+    }
+
+    /// Firecrawl bodies put per-page headers under `scrapeOptions`, and
+    /// `/v2/scrape` already honours its own `headers`. A crawl that dropped
+    /// them would be the same silent-ignore as #346.
+    #[test]
+    fn scrape_options_headers_reach_the_crawl_request() {
+        let opts = Some(serde_json::json!({
+            "headers": { "Authorization": "Bearer x", "X-Env": "staging" }
+        }));
+        let parsed = scrape_opts_to_internal(&opts).unwrap();
+        assert_eq!(
+            parsed.headers.get("Authorization"),
+            Some(&"Bearer x".to_string())
+        );
+        assert_eq!(parsed.headers.get("X-Env"), Some(&"staging".to_string()));
+
+        // Absent or null stays empty rather than erroring.
+        assert!(scrape_opts_to_internal(&None).unwrap().headers.is_empty());
+        assert!(
+            scrape_opts_to_internal(&Some(serde_json::json!({ "headers": null })))
+                .unwrap()
+                .headers
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_malformed_scrape_options_headers_is_rejected_not_ignored() {
+        for bad in [
+            serde_json::json!({ "headers": "Authorization: x" }),
+            serde_json::json!({ "headers": { "X-Num": 1 } }),
+            serde_json::json!({ "headers": ["a", "b"] }),
+        ] {
+            assert!(
+                scrape_opts_to_internal(&Some(bad.clone())).is_err(),
+                "should reject {bad}"
+            );
         }
     }
 

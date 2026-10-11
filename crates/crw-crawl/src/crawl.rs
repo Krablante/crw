@@ -1,7 +1,7 @@
 use crw_core::config::LlmConfig;
 use crw_core::error::CrwResult;
 use crw_core::types::{
-    CrawlRequest, CrawlState, CrawlStatus, RequestedRenderer, ScrapeData, resolve_pinned_renderer,
+    CrawlRequest, CrawlState, CrawlStatus, LlmUsage, ScrapeData, resolve_pinned_renderer,
 };
 use crw_extract::readability::extract_links;
 use crw_renderer::FallbackRenderer;
@@ -13,6 +13,7 @@ use uuid::Uuid;
 
 use crate::robots::RobotsTxt;
 use crate::single::derive_target_warning;
+use crate::url_filter::normalize_url;
 
 /// Default URL discovery limit when a caller doesn't specify one.
 pub const DEFAULT_MAX_DISCOVERED_URLS: usize = 5000;
@@ -90,18 +91,79 @@ fn enqueue_discovered_links(
             if !is_safe_url(&link_url) {
                 continue;
             }
-            let link_host = link_url.host_str().unwrap_or("");
-            let link_origin = format!("{}://{}", link_url.scheme(), link_host);
-            if link_origin != origin {
+            // Full origin, port included. `map` next door already compares
+            // this way (`discover_urls`). Building it as scheme + host dropped
+            // the port, so a seed on `https://example.com/` treated
+            // `https://example.com:8443/` as the same site and crawled it. That
+            // was merely over-broad while the crawl sent no headers of its own;
+            // with `CrawlRequest::headers` it would replay the caller's
+            // credentials to a different service on the same host.
+            if link_url.origin().ascii_serialization() != origin {
                 continue;
             }
-            let normalized = normalize_url(&link);
-            if !visited.contains(&normalized) && visited.len() < max_pages {
-                visited.insert(normalized.clone());
-                queue.push_back((normalized, depth + 1));
+            // Dedup on the canonical key, but enqueue the link as the page
+            // wrote it. Enqueueing the key instead meant the crawl fetched a
+            // lowercased URL: on a case-sensitive origin `/docs/Guide` went out
+            // as `/docs/guide` and 404'd, `?id=AbC` lost its token, and the
+            // document's `source_url` reported a URL that was never requested.
+            let key = normalize_url(&link);
+            if !visited.contains(&key) && visited.len() < max_pages {
+                visited.insert(key);
+                // The fragment is never sent on the wire, so strip it here
+                // rather than asking the renderer to.
+                let mut fetch_url = link_url.clone();
+                fetch_url.set_fragment(None);
+                queue.push_back((fetch_url.into(), depth + 1));
             }
         }
     }
+}
+
+/// Build the placeholder document a crawl or batch returns for a URL it could not read.
+///
+/// Carries only the URL, the status (0 when there was no response at all) and
+/// the reason, stamped through the same `block` field the scrape and batch
+/// paths already use, so every surface that already understands "this document
+/// is not a page you asked for" understands this one too, and the caller's
+/// `completed - blocked` billing keeps it free.
+pub fn failed_page(url: &str, status_code: u16, reason: String) -> ScrapeData {
+    ScrapeData {
+        metadata: crw_core::types::PageMetadata {
+            source_url: url.to_string(),
+            status_code,
+            ..Default::default()
+        },
+        block: Some(crw_core::types::BlockOutcome {
+            vendor: crw_core::types::HTTP_ERROR_VENDOR.to_string(),
+            reason,
+        }),
+        ..Default::default()
+    }
+}
+
+/// Record a failed page and publish progress, mirroring the success path's
+/// bookkeeping so `completed`, `blocked` and `total` never disagree.
+fn push_failed_page(
+    data: ScrapeData,
+    id: Uuid,
+    state_tx: &tokio::sync::watch::Sender<CrawlState>,
+    results: &mut Vec<ScrapeData>,
+    blocked: &mut u32,
+    total: u32,
+) {
+    results.push(data);
+    *blocked += 1;
+    // Progress carries no data: the full array ships once, in Completed.
+    let _ = state_tx.send(CrawlState {
+        id,
+        success: true,
+        status: CrawlStatus::InProgress,
+        total,
+        completed: results.len() as u32,
+        blocked: *blocked,
+        data: Vec::new(),
+        error: None,
+    });
 }
 
 /// Run a BFS crawl starting from a URL.
@@ -151,16 +213,17 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
         }
     };
 
-    // Apply "pinned implies JS" once per crawl, mirroring single.rs.
+    // Apply "pinned implies JS" once per crawl, mirroring single.rs. The rule
+    // lives in `RequestedRenderer::implies_js` (the single source both entry
+    // points consume): browser pins coerce a JS render, the wire-level
+    // impersonated pin and an explicit Auto do not.
     let pinned_renderer = resolve_pinned_renderer(req.renderer);
-    let effective_render_js = if req.renderer.is_some()
-        && req.renderer != Some(RequestedRenderer::Auto)
-        && req.render_js.is_none()
-    {
-        Some(true)
-    } else {
-        req.render_js
-    };
+    let effective_render_js =
+        if req.renderer.is_some_and(|r| r.implies_js()) && req.render_js.is_none() {
+            Some(true)
+        } else {
+            req.render_js
+        };
 
     let base_url = match url::Url::parse(&req.url) {
         Ok(u) => {
@@ -176,13 +239,11 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
         }
     };
 
-    let origin = match base_url.host_str() {
-        Some(host) => format!("{}://{}", base_url.scheme(), host),
-        None => {
-            send_failed(id, &state_tx, "URL has no host".into());
-            return;
-        }
-    };
+    if base_url.host_str().is_none() {
+        send_failed(id, &state_tx, "URL has no host".into());
+        return;
+    }
+    let origin = base_url.origin().ascii_serialization();
 
     // Robots/sitemap egress must match the page egress: prefer the per-crawl
     // BYOP pool, then the config rotator, then the legacy single `proxy`. Never
@@ -200,8 +261,13 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
     // "" to reqwest::Proxy::all, which rejects it with "builder error"
     // (issue #154). A genuinely malformed non-empty value still fails closed below.
     .filter(|p| !p.trim().is_empty());
+    // Without these a seed host that blackholes `/robots.txt` hangs this fetch
+    // forever: the job holds one of the process-wide crawl permits and stays
+    // `InProgress` indefinitely, and non-terminal jobs are never TTL-evicted.
     let mut client_builder = reqwest::Client::builder()
         .user_agent(user_agent)
+        .timeout(ROBOTS_FETCH_TIMEOUT)
+        .connect_timeout(ROBOTS_CONNECT_TIMEOUT)
         .redirect(crw_core::url_safety::safe_redirect_policy());
     if let Some(ref proxy_url) = robots_proxy {
         match reqwest::Proxy::all(proxy_url) {
@@ -210,7 +276,11 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
                 send_failed(
                     id,
                     &state_tx,
-                    format!("invalid crawl proxy URL '{proxy_url}': {e}"),
+                    format!(
+                        "invalid crawl proxy URL '{}': {}",
+                        crw_core::redact_proxy_url(proxy_url),
+                        crw_core::error::reqwest_message(e)
+                    ),
                 );
                 return;
             }
@@ -220,13 +290,18 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
         .build()
         .expect("reqwest client build should not fail");
 
-    let robots = if respect_robots {
-        RobotsTxt::fetch(&origin, &client)
-            .await
-            .unwrap_or_else(|_| RobotsTxt::parse(""))
-    } else {
-        RobotsTxt::parse("")
-    };
+    // Fails open. An unreadable robots.txt is not a licence to fail the job:
+    // the crawl proceeds with no rules, so an origin that 503s the file cannot
+    // stop a crawl outright.
+    let robots =
+        if respect_robots {
+            RobotsTxt::fetch(&origin, &client).await.unwrap_or_else(|e| {
+            tracing::warn!(error = %e, "robots.txt unavailable, crawling without its rules");
+            RobotsTxt::default()
+        })
+        } else {
+            RobotsTxt::default()
+        };
 
     let semaphore = Arc::new(Semaphore::new(max_concurrency));
     // Key the rate limiter by eTLD+1 so subdomains under the same registered
@@ -252,8 +327,13 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
             break;
         }
 
+        // Match on path AND query. `is_allowed(parsed.path())` drops the query,
+        // which silently allows everything a site keyed its rules on. The
+        // exact failure `is_url_allowed`'s doc comment describes, and which
+        // `discover_urls` already avoids. This is the surface that fetches at
+        // volume, so it was the one that mattered.
         if let Ok(parsed) = url::Url::parse(&url)
-            && !robots.is_allowed(parsed.path())
+            && !robots.is_url_allowed(&parsed)
         {
             tracing::debug!(url, "Blocked by robots.txt");
             continue;
@@ -285,11 +365,9 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
             }
             None => renderer.pick_proxy_for_url(&url),
         };
-        let empty_headers: std::collections::HashMap<String, String> =
-            std::collections::HashMap::new();
         let fetch_fut = renderer.fetch(
             &url,
-            &empty_headers,
+            &req.headers,
             effective_render_js,
             req.wait_for,
             pinned_renderer,
@@ -302,20 +380,42 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(url, error = %e, "Crawl: failed to fetch page");
+                push_failed_page(
+                    failed_page(&url, 0, e.to_string()),
+                    id,
+                    &state_tx,
+                    &mut results,
+                    &mut blocked,
+                    visited.len() as u32,
+                );
                 continue;
             }
         };
 
         // The CDN answered for a dead origin, so this page has no content and no
-        // links worth following — its body is the CDN's error page. Skipped like
-        // any other failed fetch (the `continue` above) rather than counted as a
-        // crawled page: a crawl of a site whose origin is down was reporting
-        // `completed: 1` with Cloudflare's apology as the page.
+        // links worth following: its body is the CDN's error page. It is
+        // recorded as a blocked page rather than a crawled one: a crawl of a
+        // site whose origin is down was reporting `completed: 1` with
+        // Cloudflare's apology as the page. `blocked` keeps it out of the bill
+        // (the caller charges `completed - blocked`) while the caller can still
+        // see which URL failed and why.
         if crate::single::is_cdn_origin_error(fetch_result.status_code) {
             tracing::warn!(
                 url,
                 status = fetch_result.status_code,
                 "Crawl: CDN could not reach the origin"
+            );
+            push_failed_page(
+                failed_page(
+                    &url,
+                    fetch_result.status_code,
+                    "CDN could not reach origin".to_string(),
+                ),
+                id,
+                &state_tx,
+                &mut results,
+                &mut blocked,
+                visited.len() as u32,
             );
             continue;
         }
@@ -355,6 +455,18 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
                 Ok(data) => data,
                 Err(err) => {
                     tracing::warn!(url, error = %err, "Crawl: PDF conversion failed");
+                    push_failed_page(
+                        failed_page(
+                            &url,
+                            fetch_result.status_code,
+                            format!("PDF conversion failed: {err}"),
+                        ),
+                        id,
+                        &state_tx,
+                        &mut results,
+                        &mut blocked,
+                        visited.len() as u32,
+                    );
                     continue;
                 }
             }
@@ -365,6 +477,7 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
             // async fan-out.
             match crate::extract_pool::extract_offloaded(crw_extract::OwnedExtractInput {
                 raw_html: fetch_result.html.clone(),
+                content_type: fetch_result.content_type.clone(),
                 source_url: fetch_result.url.clone(),
                 status_code: fetch_result.status_code,
                 rendered_with: fetch_result.rendered_with.clone(),
@@ -393,6 +506,18 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
                 Ok(data) => data,
                 Err(err) => {
                     tracing::warn!(url, error = %err, "Crawl: extraction failed");
+                    push_failed_page(
+                        failed_page(
+                            &url,
+                            fetch_result.status_code,
+                            format!("extraction failed: {err}"),
+                        ),
+                        id,
+                        &state_tx,
+                        &mut results,
+                        &mut blocked,
+                        visited.len() as u32,
+                    );
                     continue;
                 }
             }
@@ -468,9 +593,10 @@ async fn run_crawl_inner(opts: CrawlOptions<'_>) {
             {
                 Ok(result) => {
                     data.json = Some(result.value);
-                    if data.llm_usage.is_none() {
-                        data.llm_usage = result.usage;
-                    }
+                    // One leg per page today, but the same trap as the other
+                    // call sites: accumulate so a second leg here cannot go
+                    // unbilled the way it did in single.rs and pdf.rs.
+                    LlmUsage::accumulate(&mut data.llm_usage, result.usage);
                 }
                 Err(e) => {
                     tracing::warn!(url = url.as_str(), "Crawl LLM extraction failed: {e}")
@@ -555,12 +681,25 @@ pub struct DiscoverResult {
     pub urls: Vec<String>,
     pub dropped_action_count: usize,
     pub stripped_tracking_count: usize,
+    /// Sitemap documents fetched and parsed during discovery (issue #440).
+    /// Empty when `use_sitemap` is off or the site has no reachable sitemap.
+    pub sitemaps: Vec<String>,
 }
 
 /// If the sitemap phase yields at least this many URLs and `crawl_fallback`
 /// is true, the BFS phase still runs but with a much smaller time budget
 /// (we have plenty already; spending the full timeout on slow HTML fetches
 /// would burn time for marginal gain).
+/// Read timeout for the one-shot `robots.txt` fetch. In `run_crawl` this is the
+/// only bound on that request: unlike `discover_urls`, `CrawlOptions` carries no
+/// overall deadline, and `deadline_ms_per_page` never reaches this call.
+const ROBOTS_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Connect timeout for the `robots.txt` fetch.
+const ROBOTS_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const DISCOVERY_FETCH_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+const DISCOVERY_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 const SITEMAP_SUFFICIENT_THRESHOLD: usize = 50;
 /// Hard ceiling on the BFS crawl phase when sitemap was sufficient.
 const BFS_SHORT_BUDGET_SECS: u64 = 30;
@@ -739,20 +878,26 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
         .filter(|p| !p.trim().is_empty());
     let mut discover_client_builder = reqwest::Client::builder()
         .user_agent(user_agent)
-        .timeout(std::time::Duration::from_secs(15))
-        .connect_timeout(std::time::Duration::from_secs(5))
+        .timeout(DISCOVERY_FETCH_TIMEOUT)
+        .connect_timeout(DISCOVERY_CONNECT_TIMEOUT)
         .redirect(crw_core::url_safety::safe_redirect_policy());
     if let Some(ref proxy_url) = discover_proxy {
         let p = reqwest::Proxy::all(proxy_url).map_err(|e| {
+            // NEVER interpolate `proxy_url` itself: it carries `user:pass@`.
+            let redacted = crw_core::redact_proxy_url(proxy_url);
             crw_core::error::CrwError::InvalidRequest(format!(
-                "invalid proxy URL '{proxy_url}': {e}"
+                "invalid proxy URL '{redacted}': {}",
+                crw_core::error::reqwest_message(e)
             ))
         })?;
         discover_client_builder = discover_client_builder.proxy(p);
     }
-    let client = discover_client_builder
-        .build()
-        .map_err(|e| crw_core::error::CrwError::Internal(format!("http client build: {e}")))?;
+    let client = discover_client_builder.build().map_err(|e| {
+        crw_core::error::CrwError::Internal(format!(
+            "http client build: {}",
+            crw_core::error::reqwest_message(e)
+        ))
+    })?;
 
     // The base URL is always part of the result, so seed it up front and let it
     // count against `max_urls`. Appending it at the very end instead would push the
@@ -760,6 +905,7 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
     // not among the discovered URLs — a caller asking for 10 would get 11.
     let mut all_urls: HashSet<String> = HashSet::new();
     all_urls.insert(base_url.to_string());
+    let mut sitemaps: Vec<String> = Vec::new();
 
     // robots.txt is fetched OUTSIDE the `use_sitemap` block: the BFS phase needs
     // its Disallow rules even when sitemap discovery is switched off. (It used to
@@ -768,12 +914,26 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
     // The client's own 15s timeout is longer than a short caller timeout, so it
     // is additionally clamped by the overall deadline — otherwise a slow
     // robots.txt alone could burn the whole budget and lose every result.
+    // Half the remaining budget, not all of it: a robots.txt that hangs used to
+    // be handed the whole deadline, so the seed and the sitemap probes got
+    // nothing and discovery came back with zero URLs. Half leaves the work its
+    // share. Like `run_crawl` this fails open, because an origin that cannot
+    // serve the file has not thereby forbidden anything.
     let robots = match remaining_budget(overall_deadline) {
-        Some(budget) => tokio::time::timeout(budget, RobotsTxt::fetch(&origin, &client))
-            .await
-            .unwrap_or_else(|_| Ok(RobotsTxt::parse("")))
-            .unwrap_or_else(|_| RobotsTxt::parse("")),
-        None => RobotsTxt::parse(""),
+        Some(budget) => {
+            match tokio::time::timeout(budget / 2, RobotsTxt::fetch(&origin, &client)).await {
+                Ok(Ok(robots)) => robots,
+                Ok(Err(error)) => {
+                    tracing::warn!(error = %error, "robots.txt unavailable, discovering without its rules");
+                    RobotsTxt::default()
+                }
+                Err(_) => {
+                    tracing::warn!("robots.txt fetch timed out, discovering without its rules");
+                    RobotsTxt::default()
+                }
+            }
+        }
+        None => RobotsTxt::default(),
     };
 
     if use_sitemap {
@@ -878,7 +1038,7 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
         // zero-result 504 this whole change exists to prevent. The inner deadline
         // still does the real work (it returns partial sitemap results); this timeout
         // is the guarantee that the phase can never outlive its budget.
-        let sitemap_urls = match remaining_budget(overall_deadline) {
+        let walk = match remaining_budget(overall_deadline) {
             Some(budget) => tokio::time::timeout(
                 budget,
                 crate::sitemap::fetch_sitemap_tree(
@@ -895,9 +1055,10 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
             )
             .await
             .unwrap_or_default(),
-            None => Vec::new(),
+            None => crate::sitemap::SitemapWalk::default(),
         };
-        for u in sitemap_urls {
+        sitemaps = walk.sitemaps;
+        for u in walk.pages {
             if all_urls.len() >= max_urls {
                 break;
             }
@@ -916,6 +1077,7 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
             urls,
             dropped_action_count,
             stripped_tracking_count,
+            sitemaps,
         });
     }
 
@@ -1095,13 +1257,8 @@ pub async fn discover_urls(opts: DiscoverOptions<'_>) -> CrwResult<DiscoverResul
         urls,
         dropped_action_count,
         stripped_tracking_count,
+        sitemaps,
     })
-}
-
-/// Normalize URL by removing fragment and trailing slash.
-fn normalize_url(url: &str) -> String {
-    let without_fragment = url.split('#').next().unwrap_or(url);
-    without_fragment.trim_end_matches('/').to_lowercase()
 }
 
 #[cfg(test)]
@@ -1124,11 +1281,57 @@ mod tests {
         );
     }
 
+    /// A page the crawl could not read must come back marked, not silently
+    /// dropped and not billable: `block` is what every surface (v1, v2, the
+    /// SaaS biller's `completed - blocked`) already reads to tell a real page
+    /// from a refused one.
     #[test]
-    fn normalize_url_lowercase() {
+    fn failed_page_is_marked_blocked_and_carries_the_reason() {
+        let d = failed_page("https://example.com/dead", 0, "connect timeout".into());
+        assert_eq!(d.metadata.source_url, "https://example.com/dead");
+        // No response at all, so there is no status to report.
+        assert_eq!(d.metadata.status_code, 0);
+        assert!(d.markdown.is_none() && d.html.is_none());
+        let block = d.block.expect("a failed page must be marked");
+        assert_eq!(block.vendor, crw_core::types::HTTP_ERROR_VENDOR);
+        assert_eq!(block.reason, "connect timeout");
+        // Not priced by the engine; the caller excludes blocked pages anyway.
+        assert_eq!(d.credit_cost, 0);
+    }
+
+    /// The CDN-origin-error case keeps the status it answered with, so a caller
+    /// can tell a 523 apart from a transport failure.
+    #[test]
+    fn failed_page_keeps_an_upstream_status_code() {
+        let d = failed_page(
+            "https://example.com/x",
+            523,
+            "CDN could not reach origin".into(),
+        );
+        assert_eq!(d.metadata.status_code, 523);
+        assert_eq!(
+            d.block.map(|b| b.reason).as_deref(),
+            Some("CDN could not reach origin")
+        );
+    }
+
+    #[test]
+    fn normalize_url_folds_scheme_and_host_only() {
+        // Scheme and host are case-insensitive per RFC 3986 §6.2.2.1 and are
+        // folded; the path is not, so its case survives into the key.
         assert_eq!(
             normalize_url("HTTPS://EXAMPLE.COM/Page"),
-            "https://example.com/page"
+            "https://example.com/Page"
+        );
+    }
+
+    #[test]
+    fn normalize_url_path_case_distinguishes_two_pages() {
+        // The whole point of not folding the path: these are two documents on
+        // any case-sensitive origin and must not share a frontier slot.
+        assert_ne!(
+            normalize_url("https://example.com/Guide"),
+            normalize_url("https://example.com/guide")
         );
     }
 
@@ -1136,7 +1339,7 @@ mod tests {
     fn normalize_url_combined() {
         assert_eq!(
             normalize_url("https://Example.Com/Path/#fragment"),
-            "https://example.com/path"
+            "https://example.com/Path"
         );
     }
 
@@ -1225,5 +1428,840 @@ mod tests {
     #[test]
     fn crawl_default_pages() {
         assert_eq!(clamp_pages(None), 100);
+    }
+
+    // ─────────────────────────── normalize_url (additional) ───────────────────────────
+
+    #[test]
+    fn normalize_url_empty_string() {
+        assert_eq!(normalize_url(""), "");
+    }
+
+    #[test]
+    fn normalize_url_only_fragment_is_empty() {
+        assert_eq!(normalize_url("#section"), "");
+    }
+
+    #[test]
+    fn normalize_url_takes_text_before_first_hash_only() {
+        // split('#').next() stops at the FIRST '#', so anything after a
+        // second '#' is discarded along with the first fragment.
+        assert_eq!(normalize_url("https://e.test/a#b#c"), "https://e.test/a");
+    }
+
+    #[test]
+    fn normalize_url_root_path_trailing_slash_stripped() {
+        assert_eq!(normalize_url("https://example.com/"), "https://example.com");
+    }
+
+    #[test]
+    fn normalize_url_multiple_trailing_slashes_all_stripped() {
+        assert_eq!(
+            normalize_url("https://example.com/path///"),
+            "https://example.com/path"
+        );
+    }
+
+    #[test]
+    fn normalize_url_query_string_preserved_byte_exact() {
+        // Query values carry IDs, base64 and signatures. Folding them broke
+        // every origin that treats them as opaque tokens.
+        assert_eq!(
+            normalize_url("https://example.com/page?Q=Hello"),
+            "https://example.com/page?Q=Hello"
+        );
+    }
+
+    #[test]
+    fn normalize_url_query_and_fragment_both_handled() {
+        assert_eq!(
+            normalize_url("https://example.com/page?q=1#frag"),
+            "https://example.com/page?q=1"
+        );
+    }
+
+    #[test]
+    fn normalize_url_relative_path_no_scheme() {
+        assert_eq!(normalize_url("/just/a/path/"), "/just/a/path");
+    }
+
+    #[test]
+    fn normalize_url_unicode_path_case_preserved() {
+        // No percent-encoding either: the key is the caller's bytes with only
+        // the authority folded.
+        assert_eq!(
+            normalize_url("https://example.com/CAFÉ"),
+            "https://example.com/CAFÉ"
+        );
+    }
+
+    #[test]
+    fn normalize_url_keeps_userinfo_default_port_and_dot_segments() {
+        // Pinning what this function deliberately does NOT do. Routing the key
+        // through `Url::parse` would drop the credentials and the `:443`, and
+        // collapse `/a/../b`, four silent changes to a value `/map` returns.
+        assert_eq!(
+            normalize_url("https://u:p@example.com:443/a/../b"),
+            "https://u:p@example.com:443/a/../b"
+        );
+    }
+
+    #[test]
+    fn normalize_url_trailing_slash_before_a_query_is_untouched() {
+        // `trim_end_matches` works on the whole string, so a slash that is not
+        // last is not a trailing slash. Trimming the PATH component instead
+        // would turn `/a/?q=1` into `/a?q=1`. On the `/map` path that is a
+        // URL the origin may well 301 or 404, which is the bug this change
+        // exists to remove, not to relocate.
+        assert_eq!(
+            normalize_url("https://example.com/a/?q=1"),
+            "https://example.com/a/?q=1"
+        );
+    }
+
+    #[test]
+    fn normalize_url_relative_path_case_preserved() {
+        // The no-scheme arm. The pre-existing relative-path test uses an
+        // already-lowercase path, so it proves nothing about the fold.
+        assert_eq!(normalize_url("/Just/A/Path/"), "/Just/A/Path");
+    }
+
+    #[test]
+    fn normalize_url_authority_without_a_path_is_folded() {
+        assert_eq!(normalize_url("HTTPS://EXAMPLE.COM"), "https://example.com");
+    }
+
+    #[test]
+    fn normalize_url_authority_is_folded_when_a_query_follows_directly() {
+        assert_eq!(
+            normalize_url("HTTPS://EXAMPLE.COM?Q=1"),
+            "https://example.com?Q=1"
+        );
+    }
+
+    #[test]
+    fn normalize_url_very_long_string_no_panic() {
+        let long = format!("https://example.com/{}", "a".repeat(5000));
+        let out = normalize_url(&long);
+        assert!(out.starts_with("https://example.com/"));
+    }
+
+    #[test]
+    fn normalize_url_whitespace_only() {
+        assert_eq!(normalize_url("   "), "   ");
+    }
+
+    #[test]
+    fn normalize_url_is_idempotent() {
+        let once = normalize_url("HTTPS://Example.COM/Path/#frag");
+        let twice = normalize_url(&once);
+        assert_eq!(once, twice);
+    }
+
+    // ─────────────────────────── is_safe_url (additional) ───────────────────────────
+
+    #[test]
+    fn is_safe_url_ipv6_loopback_blocked() {
+        assert!(!is_safe_url(&url::Url::parse("http://[::1]/").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_ipv6_ipv4_mapped_loopback_blocked() {
+        assert!(!is_safe_url(
+            &url::Url::parse("http://[::ffff:127.0.0.1]/").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_ipv6_link_local_blocked() {
+        assert!(!is_safe_url(&url::Url::parse("http://[fe80::1]/").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_ipv6_public_allowed() {
+        assert!(is_safe_url(
+            &url::Url::parse("http://[2001:4860:4860::8888]/").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_unspecified_ip_blocked() {
+        assert!(!is_safe_url(&url::Url::parse("http://0.0.0.0").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_172_range_boundary_low_allowed() {
+        // 172.15.0.0/16 is public; the private range starts at 172.16.
+        assert!(is_safe_url(
+            &url::Url::parse("http://172.15.255.255").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_172_range_lower_bound_blocked() {
+        assert!(!is_safe_url(&url::Url::parse("http://172.16.0.0").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_172_range_upper_bound_blocked() {
+        assert!(!is_safe_url(
+            &url::Url::parse("http://172.31.255.255").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_172_range_above_boundary_allowed() {
+        assert!(is_safe_url(&url::Url::parse("http://172.32.0.0").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_public_ip_allowed() {
+        assert!(is_safe_url(&url::Url::parse("http://8.8.8.8").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_null_byte_encoded_blocked() {
+        assert!(!is_safe_url(
+            &url::Url::parse("http://example.com/%00").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_exceeds_max_length_blocked() {
+        let long_path = "a".repeat(2100);
+        let url = format!("http://example.com/{long_path}");
+        assert!(!is_safe_url(&url::Url::parse(&url).unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_punycode_domain_allowed() {
+        assert!(is_safe_url(
+            &url::Url::parse("http://xn--e1aybc.xn--p1ai").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_non_default_port_public_host_allowed() {
+        assert!(is_safe_url(
+            &url::Url::parse("http://example.com:8443").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_uppercase_scheme_still_evaluated() {
+        assert!(is_safe_url(&url::Url::parse("HTTP://EXAMPLE.COM").unwrap()));
+    }
+
+    #[test]
+    fn is_safe_url_metadata_google_internal_blocked() {
+        assert!(!is_safe_url(
+            &url::Url::parse("http://metadata.google.internal").unwrap()
+        ));
+    }
+
+    #[test]
+    fn is_safe_url_wildcard_dns_nip_io_blocked() {
+        assert!(!is_safe_url(
+            &url::Url::parse("http://169.254.169.254.nip.io").unwrap()
+        ));
+    }
+
+    // ─────────────────────────── clamp_depth / clamp_pages (additional) ───────────────────────────
+
+    #[test]
+    fn crawl_max_depth_exact_boundary_allowed() {
+        assert_eq!(clamp_depth(Some(10)), 10);
+    }
+
+    #[test]
+    fn crawl_max_depth_just_below_boundary() {
+        assert_eq!(clamp_depth(Some(9)), 9);
+    }
+
+    #[test]
+    fn crawl_max_depth_zero() {
+        assert_eq!(clamp_depth(Some(0)), 0);
+    }
+
+    #[test]
+    fn crawl_max_depth_u32_max_clamped() {
+        assert_eq!(clamp_depth(Some(u32::MAX)), 10);
+    }
+
+    #[test]
+    fn crawl_max_pages_exact_boundary_allowed() {
+        assert_eq!(clamp_pages(Some(1000)), 1000);
+    }
+
+    #[test]
+    fn crawl_max_pages_just_below_boundary() {
+        assert_eq!(clamp_pages(Some(999)), 999);
+    }
+
+    #[test]
+    fn crawl_max_pages_zero() {
+        assert_eq!(clamp_pages(Some(0)), 0);
+    }
+
+    #[test]
+    fn crawl_max_pages_u32_max_clamped() {
+        assert_eq!(clamp_pages(Some(u32::MAX)), 1000);
+    }
+
+    // ─────────────────────────── remaining_budget / discovery_deadline ───────────────────────────
+
+    #[test]
+    fn remaining_budget_future_deadline_returns_some() {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let budget = remaining_budget(deadline);
+        assert!(budget.is_some());
+        assert!(budget.unwrap() <= std::time::Duration::from_secs(5));
+    }
+
+    #[test]
+    fn remaining_budget_past_deadline_returns_none() {
+        let deadline = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        assert!(remaining_budget(deadline).is_none());
+    }
+
+    #[test]
+    fn remaining_budget_deadline_right_now_returns_none() {
+        // checked_duration_since(now) for a deadline that is "now" (or a
+        // hair in the past by the time it's evaluated) is zero-or-none,
+        // and the `.filter(|d| !d.is_zero())` rejects both.
+        let deadline = std::time::Instant::now();
+        assert!(remaining_budget(deadline).is_none());
+    }
+
+    #[test]
+    fn discovery_deadline_subtracts_backstop_margin() {
+        let before = std::time::Instant::now();
+        let deadline = discovery_deadline(std::time::Duration::from_secs(10));
+        let budget = deadline.duration_since(before);
+        // Expect ~8s (10s request timeout minus the 2s margin), allow
+        // generous slack for test-runner scheduling jitter.
+        assert!(
+            budget >= std::time::Duration::from_millis(7500)
+                && budget <= std::time::Duration::from_millis(8500),
+            "budget was {budget:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_deadline_floors_at_500ms_when_timeout_smaller_than_margin() {
+        let before = std::time::Instant::now();
+        let deadline = discovery_deadline(std::time::Duration::from_secs(1));
+        let budget = deadline.duration_since(before);
+        assert!(
+            budget >= std::time::Duration::from_millis(400)
+                && budget <= std::time::Duration::from_millis(700),
+            "budget was {budget:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_deadline_zero_timeout_floors_at_500ms() {
+        let before = std::time::Instant::now();
+        let deadline = discovery_deadline(std::time::Duration::ZERO);
+        let budget = deadline.duration_since(before);
+        assert!(
+            budget >= std::time::Duration::from_millis(400)
+                && budget <= std::time::Duration::from_millis(700),
+            "budget was {budget:?}"
+        );
+    }
+
+    #[test]
+    fn discovery_deadline_large_timeout_still_subtracts_margin() {
+        let before = std::time::Instant::now();
+        let deadline = discovery_deadline(std::time::Duration::from_secs(3600));
+        let budget = deadline.duration_since(before);
+        assert!(
+            budget >= std::time::Duration::from_secs(3597)
+                && budget <= std::time::Duration::from_secs(3599),
+            "budget was {budget:?}"
+        );
+    }
+
+    // ─────────────────────────── enqueue_discovered_links ───────────────────────────
+
+    fn links_html(hrefs: &[&str]) -> String {
+        let anchors: String = hrefs
+            .iter()
+            .map(|h| format!(r#"<a href="{h}">link</a>"#))
+            .collect();
+        format!("<html><body>{anchors}</body></html>")
+    }
+
+    #[test]
+    fn enqueue_basic_same_origin_links() {
+        let html = links_html(&["/a", "/b"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(normalize_url("https://example.com/"));
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 2);
+        assert!(visited.contains("https://example.com/a"));
+        assert!(visited.contains("https://example.com/b"));
+    }
+
+    #[test]
+    fn enqueue_preserves_document_order() {
+        let html = links_html(&["/first", "/second", "/third"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        let order: Vec<String> = queue.iter().map(|(u, _)| u.clone()).collect();
+        assert_eq!(
+            order,
+            vec![
+                "https://example.com/first".to_string(),
+                "https://example.com/second".to_string(),
+                "https://example.com/third".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn enqueue_cross_origin_links_filtered_out() {
+        let html = links_html(&["https://other.com/page", "/same-origin"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/same-origin");
+    }
+
+    #[test]
+    fn enqueue_duplicate_links_on_same_page_deduped() {
+        let html = links_html(&["/dup", "/dup", "/dup"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn enqueue_already_visited_url_not_requeued() {
+        let html = links_html(&["/seen"]);
+        let mut visited = HashSet::new();
+        visited.insert(normalize_url("https://example.com/seen"));
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn enqueue_cycle_back_to_start_page_not_requeued() {
+        // Simulates a page whose links include the crawl's own start URL —
+        // a classic cycle. `visited` already holds the start URL (seeded by
+        // `run_crawl_inner` before the loop begins), so it must not re-enter
+        // the queue.
+        let html = links_html(&["/", "/other"]);
+        let mut visited = HashSet::new();
+        visited.insert(normalize_url("https://example.com/"));
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/page",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            1,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/other");
+    }
+
+    #[test]
+    fn enqueue_max_pages_boundary_stops_enqueueing() {
+        let html = links_html(&["/a", "/b", "/c"]);
+        let mut visited: HashSet<String> =
+            ["https://example.com".to_string()].into_iter().collect();
+        let mut queue = VecDeque::new();
+        // visited already has 2 entries; cap is 2, so nothing new fits.
+        visited.insert("https://example.com/existing".to_string());
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            2,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn enqueue_max_pages_exact_boundary_allows_last_slot() {
+        let html = links_html(&["/a", "/b"]);
+        let mut visited: HashSet<String> =
+            ["https://example.com".to_string()].into_iter().collect();
+        let mut queue = VecDeque::new();
+        // max_pages=2, visited already has 1 entry, so exactly one more fits.
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            2,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn enqueue_relative_links_resolved_against_page_url() {
+        let html = links_html(&["about"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/blog/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/blog/about");
+    }
+
+    #[test]
+    fn enqueue_fragment_stripped_from_queued_url() {
+        let html = links_html(&["/page#section"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue[0].0, "https://example.com/page");
+    }
+
+    #[test]
+    fn enqueue_javascript_mailto_tel_links_ignored() {
+        let html = links_html(&[
+            "javascript:void(0)",
+            "mailto:a@example.com",
+            "tel:+1234567890",
+            "/real-page",
+        ]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/real-page");
+    }
+
+    /// A different port is a different origin, matching `discover_urls`'s BFS
+    /// phase. This used to be pinned the other way and labelled a known bug:
+    /// harmless while the crawl sent no caller headers, a credential-scope hole
+    /// the moment `CrawlRequest::headers` existed, since an admin console on
+    /// `:9999` would receive the seed's `Authorization`.
+    #[test]
+    fn enqueue_same_host_different_port_is_a_different_origin() {
+        let html = links_html(&["https://example.com:9999/admin"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert!(queue.is_empty(), "a different port must not be followed");
+    }
+
+    /// The default port is not a different origin: `Url::origin()` omits it, so
+    /// an explicit `:443` link from a plain `https://` seed still gets crawled.
+    #[test]
+    fn enqueue_explicit_default_port_is_still_same_origin() {
+        let html = links_html(&["https://example.com:443/page"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn enqueue_non_ascii_href_no_panic() {
+        let html = links_html(&["/café/naïve"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+    }
+
+    #[test]
+    fn enqueue_empty_html_no_links() {
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            "",
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert!(queue.is_empty());
+    }
+
+    #[test]
+    fn enqueue_malformed_html_no_panic() {
+        let html = "<html><body><a href=/broken<a href='/other'>text</a>";
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        // Must not panic regardless of what scraper's lenient parser recovers.
+        enqueue_discovered_links(
+            html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+    }
+
+    #[test]
+    fn enqueue_anchor_without_href_ignored() {
+        let html = r#"<html><body><a name="top">no href</a><a href="/ok">ok</a></body></html>"#;
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/ok");
+    }
+
+    #[test]
+    fn enqueue_host_case_variation_links_deduped_via_normalize() {
+        // Host case IS folded, so these two hrefs are one page.
+        let html = links_html(&["https://EXAMPLE.com/page", "https://example.com/page"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1, "host case is folded, so this is one page");
+    }
+
+    #[test]
+    fn enqueue_keeps_path_case_of_the_link_as_written() {
+        // The regression this file exists to prevent: the crawl used to enqueue
+        // its own dedup key, so a mixed-case path went out lowercased and 404'd
+        // on any case-sensitive origin.
+        let html = links_html(&["/docs/Guide"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue[0].0, "https://example.com/docs/Guide");
+    }
+
+    #[test]
+    fn enqueue_keeps_query_token_case_of_the_link_as_written() {
+        let html = links_html(&["/item?id=AbC123"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue[0].0, "https://example.com/item?id=AbC123");
+    }
+
+    #[test]
+    fn enqueue_path_case_variants_are_two_distinct_pages() {
+        let html = links_html(&["/Guide", "/guide"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 2, "case-sensitive paths are distinct pages");
+    }
+
+    #[test]
+    fn enqueue_trailing_slash_variant_is_deduped_but_fetched_as_written() {
+        // `/a/` and `/a` share a dedup key, and whichever link the page wrote
+        // first is what goes on the wire, not the stripped key.
+        let html = links_html(&["/a/", "/a"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue[0].0, "https://example.com/a/");
+    }
+
+    #[test]
+    fn enqueue_stops_mid_page_once_cap_reached() {
+        let html = links_html(&["/a", "/b", "/c", "/d", "/e"]);
+        let mut visited: HashSet<String> =
+            ["https://example.com".to_string()].into_iter().collect();
+        let mut queue = VecDeque::new();
+        // Cap allows 3 more beyond the seed.
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            4,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue.len(), 3);
+    }
+
+    #[test]
+    fn enqueue_depth_is_incremented_by_one() {
+        let html = links_html(&["/a"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            3,
+        );
+        assert_eq!(queue[0].1, 4);
+    }
+
+    #[test]
+    fn enqueue_depth_zero_becomes_one() {
+        let html = links_html(&["/a"]);
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        enqueue_discovered_links(
+            &html,
+            "https://example.com/",
+            "https://example.com",
+            100,
+            &mut visited,
+            &mut queue,
+            0,
+        );
+        assert_eq!(queue[0].1, 1);
     }
 }

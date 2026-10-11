@@ -16,6 +16,7 @@
 //! assert!(config.server.port > 0);
 //! ```
 
+pub mod body;
 pub mod config;
 pub mod deadline;
 pub mod error;
@@ -32,6 +33,7 @@ pub mod url_safety;
 pub use config::AppConfig;
 pub use deadline::Deadline;
 pub use error::{CrwError, CrwResult};
-pub use proxy::{ProxyEntry, ProxyRotation, ProxyRotator};
+pub use proxy::{ProxyEntry, ProxyRotation, ProxyRotator, redact_proxy_url};
 pub use reserved_sem::{BatchGate, LanePermit, ReservedSemaphore};
 pub use scrape_class::{REQUEST_CLASS, ScrapeClass, current_scrape_class};
+pub use types::is_html_like_content_type;

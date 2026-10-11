@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "crw"
-version = "0.31.0"
+version = "0.37.2"
 description = "Python SDK for CRW web scraper — scrape, crawl, and map any website from Python"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -34,8 +34,8 @@ crewai = ["crewai>=0.100.0"]
 [project.urls]
 Homepage = "https://fastcrw.com"
 Documentation = "https://docs.fastcrw.com"
-Repository = "https://github.com/us/crw"
-Issues = "https://github.com/us/crw/issues"
+Repository = "https://github.com/fastcrw/crw"
+Issues = "https://github.com/fastcrw/crw/issues"
 
 [project.scripts]
 crw-mcp = "crw.__main__:main"

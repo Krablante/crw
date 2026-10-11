@@ -254,10 +254,19 @@ Response:
   {
     "success": true,
     "data": {
-      "links": ["https://example.com", "https://example.com/about", "..."]
+      "links": ["https://example.com", "https://example.com/about", "..."],
+      "sitemaps": ["https://example.com/sitemap.xml", "https://example.com/product-sitemap.xml"]
     }
   }
-  If truncated: "truncated": true, "totalDiscovered": N
+  ("truncated": true and "totalDiscovered": N are added by the MCP crw_map
+  tool when it bounds the list; the REST endpoint returns links unbounded up
+  to the requested limit.)
+
+  "sitemaps" lists the sitemap documents that were fetched and parsed during
+  discovery (robots.txt declarations, the well-known fallback paths, and every
+  nested child of a sitemap index). Sitemap files are not pages, so they stay
+  out of "links". Empty when useSitemap is false or no sitemap is reachable,
+  and partial when discovery stops early on limit or timeout.
 
 ────────────────────────────────────────────────────────────────────────────────
 ### 4.4  POST /v1/search
@@ -603,7 +612,7 @@ Use crw-browse when:
 
 Install:
   cargo install crw-browse
-  # Or prebuilt binary from https://github.com/us/crw/releases/tag/v0.4.0
+  # Or prebuilt binary from https://github.com/fastcrw/crw/releases/tag/v0.4.0
 
 Register alongside crw-mcp (it uses stdio transport, self-hosted, no cloud account needed):
   claude mcp add crw-browse -- crw-browse
@@ -915,7 +924,7 @@ Docs home:          https://docs.fastcrw.com
 API playground:     https://fastcrw.com/playground
 Agent skill:        https://docs.fastcrw.com/agent-onboarding/SKILL.md
 OpenAPI contract:   https://docs.fastcrw.com/openapi.json
-GitHub:             https://github.com/us/crw
+GitHub:             https://github.com/fastcrw/crw
 MCP Registry:       https://registry.modelcontextprotocol.io/?q=crw
 PyPI (crw):         https://pypi.org/project/crw/
 npm (crw-sdk):      https://www.npmjs.com/package/crw-sdk

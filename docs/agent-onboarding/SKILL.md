@@ -6,7 +6,7 @@ metadata:
   author: us
   version: "0.3.0"
   homepage: https://fastcrw.com
-  repository: https://github.com/us/crw
+  repository: https://github.com/fastcrw/crw
 allowed-tools: Bash(crw:*) Bash(curl:*) Read
 ---
 
@@ -37,7 +37,7 @@ npx crw-mcp@latest init      # skill only
 
 ## MCP Tools
 
-> **Output bounds:** By default, content is truncated to ~15 000 chars (`crw_scrape`, `crw_check_crawl_status`, `crw_parse_file`, and any page content inlined into `crw_search` results via `scrapeOptions`) and `crw_map` returns ≤ 100 URLs. Truncated results carry a `truncated: true` marker (`crw_map` also adds `totalDiscovered`). Pass `maxLength: 0` or `limit: 0` to opt out of bounding. `crw_search` does not advertise `maxLength`, so an agent will not discover it, but a hand-written client may still pass it.
+> **Output bounds:** By default, content is truncated to ~15 000 chars (`crw_scrape`, `crw_check_crawl_status`, `crw_parse_file`, and any page content inlined into `crw_search` results via `scrapeOptions`) and `crw_map` returns ≤ 100 URLs and ≤ 100 sitemaps. Truncated results carry a `truncated: true` marker (`crw_map` also adds `totalDiscovered` for links and `totalSitemaps` for sitemaps). Pass `maxLength: 0` or `limit: 0` to opt out of bounding. `crw_search` does not advertise `maxLength`, so an agent will not discover it, but a hand-written client may still pass it.
 
 ### crw_scrape
 
@@ -51,7 +51,7 @@ Parameters:
 - `excludeTags` — Exclude content matching these CSS selectors (e.g. `["nav", "footer"]`)
 - `renderJs` — Force JavaScript rendering. Default: auto-detect (null)
 - `waitFor` — Milliseconds to wait after page load before capturing
-- `renderer` — Renderer override (e.g. `"playwright"`)
+- `renderer` — Renderer override (e.g. `"chrome"`)
 - `maxLength` — Truncate output to this many chars. `0` = unbounded. Default: ~15 000
 
 ### crw_crawl
@@ -196,6 +196,6 @@ Available fields: `title`, `url`, `description`, `snippet`, `position`,
 
 - Cloud API: https://fastcrw.com — 1000 one-time lifetime free credits (never resets, not monthly)
 - Docs: https://docs.fastcrw.com
-- GitHub: https://github.com/us/crw
+- GitHub: https://github.com/fastcrw/crw
 - Native API: `/v1/scrape`, `/v1/crawl`, `/v1/map`, and `/v1/search` are the recommended routes for new CRW integrations
 - Firecrawl migration: `/v2/*` is a compatibility layer, not the default API for new builds

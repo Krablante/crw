@@ -33,6 +33,13 @@
 //! # }
 //! ```
 
+/// One lock for every test that mutates process-wide env vars in this
+/// crate's unit-test binary (http_only's and impersonated's loopback escape
+/// hatch flips). Without a SHARED lock, two modules flipping the same var
+/// concurrently race each other into flaky failures.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 pub mod blocklist;
 pub mod breaker;
 #[cfg(feature = "auto-browser")]
@@ -54,6 +61,9 @@ pub mod egress;
 pub mod health_telemetry;
 pub mod host_limiter;
 pub mod http_only;
+#[cfg(feature = "impersonated")]
+pub mod impersonated;
+pub mod locale;
 pub mod preference;
 pub mod traits;
 
@@ -207,6 +217,7 @@ fn renderer_kind_for(name: &str) -> Option<RendererKind> {
         "chrome_proxy" => Some(RendererKind::ChromeProxy),
         "camoufox" => Some(RendererKind::Camoufox),
         "cloak" => Some(RendererKind::Cloak),
+        "impersonated-http" => Some(RendererKind::ImpersonatedHttp),
         _ => None,
     }
 }
@@ -269,6 +280,10 @@ fn tier_timeouts_from(
         RendererKind::Cloak,
         std::time::Duration::from_millis(config.cloak_timeout()),
     );
+    // No `ImpersonatedHttp` entry: the only two readers of this map walk the
+    // JS ladder, and the impersonated tier sits outside it by design. Its
+    // budget lives in `FallbackRenderer::impersonated_timeout_ms`, the value
+    // the per-proxy cache and the hop actually use.
     m
 }
 
@@ -392,30 +407,14 @@ fn has_recovery_tier(
 
 /// Is this response an HTML document, or an unknown type we must assume is one?
 ///
-/// Two callers, one question. A browser render can only add to an HTML document,
-/// and the HTML structural heuristics in `antibot::classify` are only meaningful
-/// on one (`crw_crawl::single::classify_block`).
-///
-/// The HTTP tier decodes every non-PDF response as HTML regardless of its
-/// declared type, so an empty `application/json` / `text/plain` / `image/*` /
-/// archive response is indistinguishable from an empty HTML shell by body shape
-/// alone. A browser cannot add content to any of those, so escalating them buys
-/// nothing but latency. Absent or unrecognised types stay eligible: a server
-/// that omits `Content-Type` on a bot-wall shell is exactly the case worth
-/// escalating.
-pub fn is_html_like_content_type(content_type: Option<&str>) -> bool {
-    match content_type {
-        None => true,
-        Some(ct) => {
-            let ct = ct.trim().to_ascii_lowercase();
-            ct.is_empty()
-                || ct == "text/html"
-                || ct == "application/xhtml+xml"
-                || ct == "application/xml"
-                || ct == "text/xml"
-        }
-    }
-}
+/// Three callers now, one question. A browser render can only add to an HTML
+/// document, the HTML structural heuristics in `antibot::classify` are only
+/// meaningful on one (`crw_crawl::single::classify_block`), and `crw_extract`
+/// uses it to decide whether running an HTML parser / HTML-to-markdown
+/// converter over the body is even meaningful. Defined in `crw-core` (shared
+/// by extract and renderer, which cannot depend on each other) and
+/// re-exported here for existing callers.
+pub use crw_core::is_html_like_content_type;
 
 fn is_fingerprint_vendor_wall(
     cf_challenge: bool,
@@ -507,6 +506,55 @@ fn is_origin_navigation_failure(e: &CrwError) -> bool {
     }
 }
 
+/// Is this failure the ORIGIN's fault, for breaker-scoping purposes only?
+///
+/// Deliberately narrower than [`is_origin_navigation_failure`], which exists to
+/// decide error ATTRIBUTION and is generous about `net::ERR_*` on purpose. The
+/// breaker asks a different question: does this failure say anything about the
+/// TIER's own health? Chromium reports a proxy tunnel that will not open, and a
+/// box that lost its network, with the same `net::ERR_` shape as a dead origin,
+/// but those are ours and must keep reaching the global window or nothing ever
+/// concludes the tier is sick. `cdp.rs::is_proxy_tunnel_error` already draws
+/// this exact line for its country-retry, with the same reasoning.
+///
+/// `ERR_NAME_NOT_RESOLVED` stays on the origin side. A resolver brown-out would
+/// produce it on every host, but so does a dead domain on one host, and the
+/// customer workloads that drive this code are full of the latter. The HTTP
+/// tier sees the same failure independently and reports `TargetUnreachable`, so
+/// a genuine resolver fault is not invisible.
+/// Did the cloak tier reject a body on CONTENT grounds rather than fail?
+///
+/// `cloak.rs` answers `Err` for two different things. A transport failure
+/// reaching the sidecar is a genuine tier fault and must keep tripping the
+/// global breaker. But a body it read and rejected, a still-challenged page or
+/// the sidecar's empty fail-open, is a verdict about the page, and a customer
+/// batch of dead origins produces a stream of them.
+///
+/// Without this split, the length floor added to `cloak.rs`'s accept arm would
+/// have MOVED the dead-origin case off the `Ok`-but-thin path, which is
+/// host-scoped, onto the `Err` path, which was not, and roughly 50 dead hosts
+/// would take the cloak tier out globally. That is the exact class this change
+/// exists to remove, so it would have been self-defeating.
+fn is_cloak_content_verdict(e: &CrwError) -> bool {
+    matches!(e, CrwError::RendererError(m)
+        if m.starts_with("cloak: still challenged")
+            || m.starts_with("cloak: empty or unusably thin body"))
+}
+
+fn is_origin_fault_for_breaker(e: &CrwError) -> bool {
+    if let CrwError::RendererError(m) = e {
+        let u = m.to_ascii_uppercase();
+        if u.contains("ERR_TUNNEL_CONNECTION_FAILED")
+            || u.contains("ERR_PROXY_CONNECTION_FAILED")
+            || u.contains("ERR_NETWORK_CHANGED")
+            || u.contains("ERR_INTERNET_DISCONNECTED")
+        {
+            return false;
+        }
+    }
+    is_origin_navigation_failure(e)
+}
+
 /// Prefix of the `warning` set when a JS escalation failed and the HTTP body was
 /// returned in its place. Public because it is BOTH the caller-facing
 /// explanation and the signal `crw_crawl::single` reads to skip a second
@@ -521,7 +569,8 @@ pub const JS_ESCALATION_FAILED: &str = "js_escalation_failed:";
 ///   - Geo gates: 451
 ///   - Origin overload: 503
 ///   - "Not found" SPAs that 404 the route but render content via JS
-///     hydration: 404, 410
+///     hydration: 404, 410 — but only when there is something to hydrate;
+///     see `soft_block_warrants_js`
 ///   - Origin error that still serves a usable page: 500
 ///
 /// Firecrawl-comparison (April 2026 bench): the JS render path recovered
@@ -535,6 +584,74 @@ fn is_soft_block_status(status_code: u16) -> bool {
         status_code,
         401 | 403 | 404 | 405 | 406 | 410 | 412 | 429 | 451 | 500 | 503
     )
+}
+
+/// Does a soft-block status justify spending the JS ladder on this body?
+///
+/// Split the set above by WHY each code is in it. For 401/403/405/406/412/429/
+/// 451/503 the status itself is the wall, and a browser is a different enough
+/// client to be handed a different answer — the ladder can change the outcome,
+/// so it always runs. For 404/410/500 the listed reason is about the BODY
+/// instead: a route that 404s and then hydrates, or an origin error that still
+/// serves a usable page. A browser cannot conjure either one; it can only
+/// execute what the body already carries.
+///
+/// So gate exactly those three on whether there is anything to execute.
+/// `warrants_browser_retry` is the existing test for that: meta-refresh,
+/// external script, or a non-trivial inline block. The SPA shell has one by
+/// construction and keeps its ladder; a bare body has nothing to hydrate, so
+/// the ladder can only rediscover the status it started from.
+///
+/// Measured before this gate, against bare fixtures: a 404 cost ~20s and a 500
+/// ~21s, each burning two browser sessions to reach
+/// `structural_failure: minimal_text on small page` — or, for the 500,
+/// "chrome returned HTTP 500 (treated as blocked); lightpanda returned HTTP 500
+/// (treated as blocked)" — before handing back the status the first fetch had.
+///
+/// The other escalation terms are deliberately left alone and still fire
+/// independently, so this narrows nothing else: a 404 that IS a Cloudflare or
+/// generic bot wall escalates via `is_blocked`, and `is_thin_content` /
+/// `is_empty_2xx` are gated on 2xx so they never saw these codes at all.
+fn soft_block_warrants_js(status_code: u16, html: &str) -> bool {
+    is_soft_block_status(status_code)
+        && (!matches!(status_code, 404 | 410 | 500) || detector::warrants_browser_retry(html))
+}
+
+/// Hard-block status set: egress-recoverable blocks only, NOT the softer
+/// 404/405/406/410/412/451/500 shapes that often carry real bodies. Single
+/// owner for the set the serial ladder derives `saw_hard_block` /
+/// `site_blocked` from (previously spelled inline at each site) and the
+/// impersonated hop's trigger.
+fn is_hard_block_status(status_code: u16) -> bool {
+    matches!(status_code, 401 | 403 | 429 | 503) || (520..=530).contains(&status_code)
+}
+
+/// Cap on the warm per-proxy fetcher caches (see
+/// `cached_per_proxy_fetcher`): bound growth under arbitrary BYOP proxies,
+/// where config pools are small but the space of raw proxy URLs is not.
+const PROXY_CLIENT_CACHE_CAP: usize = 512;
+
+/// Why the impersonated hop fired; label for logs and the route-decision
+/// metric. Kept as an enum (not a bool) so the Failover reason mapping cannot
+/// conflate a wall with a transport failure.
+#[cfg(feature = "impersonated")]
+#[derive(Clone, Copy)]
+enum ImpersonatedTrigger {
+    /// Body/header wall on the plain HTTP response (the Amazon shape).
+    Wall,
+    /// The plain HTTP fetch itself failed at the transport layer
+    /// (fingerprint-shaped TLS rejection).
+    Transport,
+}
+
+#[cfg(feature = "impersonated")]
+impl ImpersonatedTrigger {
+    fn as_str(self) -> &'static str {
+        match self {
+            ImpersonatedTrigger::Wall => "wall",
+            ImpersonatedTrigger::Transport => "transport",
+        }
+    }
 }
 
 /// Minimum remaining request budget for a network attempt to be worth making.
@@ -554,11 +671,20 @@ pub const MIN_TIER_BUDGET: Duration = Duration::from_millis(500);
 /// hard-blocked scrapes (which would otherwise fail) pay the extra time, and the
 /// SaaS→engine fetch tolerates up to 120s (`crw-client.ts TIMEOUT_MS`).
 ///
-/// ponytail: the EFFECTIVE render budget is `min(this, chrome_nav_budget_ms)`
-/// (cdp.rs `nav_budget = self.nav_budget.min(deadline.remaining())`), and
-/// `chrome_nav_budget_ms` defaults to 12_000 — keep the two equal; raising this
-/// above `chrome_nav_budget_ms` does nothing until that also moves.
-pub(crate) const CHROME_PROXY_ARM_BUDGET_MS: u64 = 12_000;
+/// Sized from a live measurement (2026-09-08, `www.carfax.ca` behind Azure Front
+/// Door): a residential Chrome render of the page takes 12.3 to 16.3 s end to
+/// end, so the previous 12_000 ms let the arm finish on 2 of 11 attempts while a
+/// pinned `chrome_proxy` with a larger budget cleared the wall 6 of 6 times.
+/// 20 s covers the measured worst case with headroom. Only the hard-blocked
+/// tail pays for it: the arm never runs on a scrape the ladder already served.
+///
+/// ponytail: the EFFECTIVE render budget is `min(this, nav_budget)` (cdp.rs
+/// `nav_budget = self.nav_budget.min(deadline.remaining())`), which is why the
+/// chrome_proxy tier is built with `chrome_nav_budget_ms.max(this)` below.
+/// Raising this alone does nothing; raising `chrome_nav_budget_ms` would also
+/// slow the direct chrome tier on the hot path, so the max is applied to the
+/// proxy tier only.
+pub(crate) const CHROME_PROXY_ARM_BUDGET_MS: u64 = 20_000;
 
 // Concurrency permits for the chrome_proxy auto-egress recovery arm are sized to
 // `config.chrome_proxy_pool_size()` at construction (see `chrome_proxy_arm_sem`) —
@@ -571,12 +697,15 @@ pub(crate) const CHROME_PROXY_ARM_BUDGET_MS: u64 = 12_000;
 // (returns the block) when none is free — best-effort recovery that never queues.
 
 /// Concurrency permits for the cloak recovery arm — sized to the sidecar's
-/// cold-solve browser cap (`CF_MAX_CONCURRENT_BROWSERS`, default 4) so the
-/// engine sheds excess with a fast clean block instead of queuing headed
-/// Turnstile solves that hold the request budget. `pub const` so it never trips
+/// cold-solve browser cap (`CLOAK_CONCURRENCY`, default 4) so the engine sheds
+/// excess with a fast clean block instead of queuing headed Turnstile solves
+/// that hold the request budget. This is the historical default; the effective
+/// value is `config.cloak_pool_size()`, so an operator can raise the tier's
+/// box-wide throughput ceiling (it is ~0.8 pages/s at 4 permits) together with
+/// the sidecar's own concurrency and memory. `pub const` so it never trips
 /// `dead_code` in a lean build (referenced only under `#[cfg(feature="cloak")]`).
 #[cfg(feature = "cloak")]
-pub const CLOAK_SEM_PERMITS: usize = 4;
+pub const CLOAK_SEM_PERMITS: usize = crw_core::config::CLOAK_DEFAULT_POOL_SIZE;
 
 /// Composite renderer that tries multiple backends in order.
 pub struct FallbackRenderer {
@@ -595,6 +724,11 @@ pub struct FallbackRenderer {
     /// `auto_egress_escalation`) — inert in a lean (no-`cloak`) build since
     /// `route_to_cloak` folds to `false` there. Default off.
     cloak_recover_on_cf: bool,
+    /// Let the cloak arm fire on a Cloudflare challenge the auto-egress arm
+    /// uncovered, not only on one the ladder itself saw. See
+    /// `RendererConfig::cloak_after_egress`. Default off; inert in a lean
+    /// (no-`cloak`) build, where the flag that reads it folds to `false`.
+    cloak_after_egress: bool,
     /// latency-qn: conditional hedge — race lightpanda+chrome concurrently.
     chrome_hedge: bool,
     /// Headroom gate for the hedge: bounds concurrent hedges to pool_size/2 so the
@@ -678,6 +812,22 @@ pub struct FallbackRenderer {
     /// headed-Chromium solves. Acquired non-blocking (`try_acquire_owned`).
     #[cfg(feature = "cloak")]
     cloak_sem: Arc<tokio::sync::Semaphore>,
+    /// Chrome-impersonating HTTP tier (wreq): the auto-chain hop between the
+    /// plain HTTP tier and the browser ladder, and the pin target for
+    /// `renderer = "impersonated-http"`. cfg-gated like `cloak_arm` so the
+    /// lean build is byte-identical. `None` when the config disables it.
+    #[cfg(feature = "impersonated")]
+    impersonated: Option<Arc<dyn PageFetcher>>,
+    /// Warm per-proxy impersonated clients, mirroring `proxy_client_cache`
+    /// (same 512 bound): a set REQUEST_PROXY is honored by the hop and the pin
+    /// alike, never bypassed. wreq reads no env proxies implicitly, so nothing
+    /// implicit is wired either way.
+    #[cfg(feature = "impersonated")]
+    impersonated_client_cache:
+        std::sync::Mutex<std::collections::HashMap<String, Arc<dyn PageFetcher>>>,
+    /// Saved impersonated-tier timeout for the per-proxy cache.
+    #[cfg(feature = "impersonated")]
+    impersonated_timeout_ms: u64,
 }
 
 impl std::fmt::Debug for FallbackRenderer {
@@ -695,6 +845,41 @@ impl std::fmt::Debug for FallbackRenderer {
             .field("render_js_default", &self.render_js_default)
             .finish()
     }
+}
+
+/// How much of the request deadline the camoufox challenge poll must leave for
+/// the cloak recovery arm, or `None` when that arm cannot fire after it.
+///
+/// The arm exists whenever a cloak endpoint is configured (it is a recovery
+/// arm, not a ladder tier, so its own `include_in_auto` does not decide this),
+/// and it is gated on `CLOAK_ARM_FLOOR_MS` of remaining deadline only while
+/// `cloak_recover_on_cf` is off. With that flag on it fires on its own fresh
+/// budget, so reserving for it would only shorten the poll for nothing.
+///
+/// It also only fires when an earlier tier left a Cloudflare challenge body
+/// behind, and camoufox reports a challenge as an error, never as a body. So
+/// the reserve pays off in exactly one shape: `mode = "auto"` with camoufox in
+/// the ladder, where chrome ran first. A camoufox pin or `mode = "camoufox"`
+/// runs nothing before it, the arm is unreachable, and holding time back would
+/// only cut the poll short. A pin issued on a deployment that also has
+/// camoufox in auto still carries the reserve; that is a per-instance ceiling
+/// worth knowing, not worth plumbing.
+///
+/// The floor is what the arm checks AFTER this tier has returned, so the
+/// reserve also covers the last poll evaluate and the awaited session
+/// teardown that sit between the end of the poll and that check. The tier
+/// honours the reserve only while more than the reserve remains; with less,
+/// it prefers its own poll to an arm that may not fire.
+#[cfg(all(feature = "camoufox", feature = "cloak"))]
+fn camoufox_challenge_reserve_ms(config: &RendererConfig) -> Option<u64> {
+    let cloak_configured = config
+        .cloak
+        .as_ref()
+        .is_some_and(|c| !c.base_url.trim().is_empty());
+    let camoufox_after_a_ladder =
+        matches!(config.mode, RendererMode::Auto) && config.camoufox_in_ladder();
+    (camoufox_after_a_ladder && cloak_configured && !config.cloak_recover_on_cf)
+        .then_some(crw_core::config::CLOAK_ARM_FLOOR_MS + camoufox::POLL_HANDOFF_MS)
 }
 
 impl FallbackRenderer {
@@ -723,6 +908,26 @@ impl FallbackRenderer {
         // instead would call a malformed URL a working recovery egress.
         let http_fallback_proxy_ready = http_concrete.has_ratelimit_proxy();
         let http = Arc::new(http_concrete) as Arc<dyn PageFetcher>;
+
+        // Chrome-impersonation HTTP tier (wreq). Constructed BEFORE the
+        // mode=none early return below: it is an HTTP tier, so `mode = "none"`
+        // ("no JS") keeps it; only the `impersonated.enabled = false` kill
+        // switch or a feature-less build leaves it out. Build failure is a
+        // hard error, never a silent fall-through to a non-impersonating
+        // client (see `ImpersonatedFetcher::new`).
+        #[cfg(feature = "impersonated")]
+        let impersonated: Option<Arc<dyn PageFetcher>> = if config.impersonated_in_chain() {
+            let tier = impersonated::ImpersonatedFetcher::new(std::time::Duration::from_millis(
+                config.impersonated_timeout(),
+            ))?;
+            tracing::info!(
+                timeout_ms = config.impersonated_timeout(),
+                "impersonated-http tier enabled"
+            );
+            Some(Arc::new(tier) as Arc<dyn PageFetcher>)
+        } else {
+            None
+        };
 
         // A pinned backend (Lightpanda/Chrome/Playwright) must have CDP compiled in
         // AND its matching endpoint configured. `Auto` and `None` remain functional
@@ -779,6 +984,7 @@ impl FallbackRenderer {
                 latency_breakdown: config.latency_breakdown,
                 auto_egress_escalation: config.auto_egress_escalation,
                 cloak_recover_on_cf: config.cloak_recover_on_cf,
+                cloak_after_egress: config.cloak_after_egress,
                 chrome_hedge: config.chrome_hedge,
                 hedge_sem: Arc::new(tokio::sync::Semaphore::new((config.pool_size / 2).max(1))),
                 chrome_proxy_arm_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -810,6 +1016,12 @@ impl FallbackRenderer {
                 cloak_arm: None,
                 #[cfg(feature = "cloak")]
                 cloak_sem: Arc::new(tokio::sync::Semaphore::new(CLOAK_SEM_PERMITS)),
+                #[cfg(feature = "impersonated")]
+                impersonated,
+                #[cfg(feature = "impersonated")]
+                impersonated_client_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+                #[cfg(feature = "impersonated")]
+                impersonated_timeout_ms: config.impersonated_timeout(),
             });
         }
 
@@ -923,7 +1135,7 @@ impl FallbackRenderer {
                         config.chrome_proxy_pool_size(),
                     )
                     .with_user_agent(&effective_ua)
-                    .with_nav_budget(config.chrome_nav_budget_ms)
+                    .with_nav_budget(config.chrome_nav_budget_ms.max(CHROME_PROXY_ARM_BUDGET_MS))
                     .with_challenge_retries(
                         config
                             .chrome_challenge_max_retries
@@ -986,12 +1198,19 @@ impl FallbackRenderer {
                 .as_ref()
                 .filter(|c| !c.base_url.trim().is_empty())
             {
-                js_renderers.push(Arc::new(camoufox::CamoufoxRenderer::new(
+                let camoufox_tier = camoufox::CamoufoxRenderer::new(
                     "camoufox",
                     &cf.base_url,
                     &cf.api_key,
                     config.camoufox_timeout(),
-                )) as Arc<dyn PageFetcher>);
+                )
+                .with_challenge_wait(config.camoufox_challenge_wait());
+                #[cfg(feature = "cloak")]
+                let camoufox_tier = match camoufox_challenge_reserve_ms(config) {
+                    Some(reserve) => camoufox_tier.with_challenge_reserve(reserve),
+                    None => camoufox_tier,
+                };
+                js_renderers.push(Arc::new(camoufox_tier) as Arc<dyn PageFetcher>);
                 tracing::info!(
                     base_url = %cf.base_url,
                     include_in_auto = cf.include_in_auto,
@@ -1077,6 +1296,7 @@ impl FallbackRenderer {
             latency_breakdown: config.latency_breakdown,
             auto_egress_escalation: config.auto_egress_escalation,
             cloak_recover_on_cf: config.cloak_recover_on_cf,
+            cloak_after_egress: config.cloak_after_egress,
             chrome_hedge: config.chrome_hedge,
             hedge_sem: Arc::new(tokio::sync::Semaphore::new((config.pool_size / 2).max(1))),
             chrome_proxy_arm_sem: Arc::new(tokio::sync::Semaphore::new(
@@ -1105,7 +1325,13 @@ impl FallbackRenderer {
             #[cfg(feature = "cloak")]
             cloak_arm,
             #[cfg(feature = "cloak")]
-            cloak_sem: Arc::new(tokio::sync::Semaphore::new(CLOAK_SEM_PERMITS)),
+            cloak_sem: Arc::new(tokio::sync::Semaphore::new(config.cloak_pool_size())),
+            #[cfg(feature = "impersonated")]
+            impersonated,
+            #[cfg(feature = "impersonated")]
+            impersonated_client_cache: std::sync::Mutex::new(std::collections::HashMap::new()),
+            #[cfg(feature = "impersonated")]
+            impersonated_timeout_ms: config.impersonated_timeout(),
         })
     }
 
@@ -1132,9 +1358,27 @@ impl FallbackRenderer {
         let Some(entry) = REQUEST_PROXY.try_with(|p| p.clone()).ok().flatten() else {
             return Ok(self.http.clone());
         };
-        // Reuse a warm per-proxy client if we've built one before.
-        if let Some(f) = self
-            .proxy_client_cache
+        Self::cached_per_proxy_fetcher(&self.proxy_client_cache, &entry, || {
+            Ok(Arc::new(http_only::HttpFetcher::with_proxy(
+                &self.http_ua,
+                entry.raw(),
+                self.http_inject_stealth,
+                std::time::Duration::from_millis(self.http_timeout_ms),
+            )?) as Arc<dyn PageFetcher>)
+        })
+    }
+
+    /// Warm per-proxy fetcher cache shared by the two HTTP-shaped tiers: reuse
+    /// a client previously bound to the same `REQUEST_PROXY` entry, else build
+    /// one via `build` (fail-closed) and remember it. The build runs OUTSIDE
+    /// the lock; the insert re-locks, so concurrent misses may build twice and
+    /// last-write-wins, which is harmless for a connection-pool cache.
+    fn cached_per_proxy_fetcher(
+        cache: &std::sync::Mutex<std::collections::HashMap<String, Arc<dyn PageFetcher>>>,
+        entry: &crw_core::ProxyEntry,
+        build: impl FnOnce() -> CrwResult<Arc<dyn PageFetcher>>,
+    ) -> CrwResult<Arc<dyn PageFetcher>> {
+        if let Some(f) = cache
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(entry.raw())
@@ -1142,22 +1386,225 @@ impl FallbackRenderer {
         {
             return Ok(f);
         }
-        let fetcher: Arc<dyn PageFetcher> = Arc::new(http_only::HttpFetcher::with_proxy(
-            &self.http_ua,
-            entry.raw(),
-            self.http_inject_stealth,
-            std::time::Duration::from_millis(self.http_timeout_ms),
-        )?);
-        let mut cache = self
-            .proxy_client_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
+        let fetcher = build()?;
+        let mut cache = cache.lock().unwrap_or_else(|e| e.into_inner());
         // Bound growth under arbitrary BYOP proxies (config pools are small).
-        if cache.len() >= 512 {
+        if cache.len() >= PROXY_CLIENT_CACHE_CAP {
             cache.clear();
         }
         cache.insert(entry.raw().to_string(), fetcher.clone());
         Ok(fetcher)
+    }
+
+    /// REQUEST_PROXY-aware impersonated fetcher lookup, mirroring
+    /// [`Self::http_fetcher_for_request`]: shared tier when no proxy is set,
+    /// warm per-proxy client built with `ImpersonatedFetcher::with_proxy`
+    /// (fail-closed) when one is. When no REQUEST_PROXY is set the shared
+    /// client falls back to wreq's system-proxy matcher, which reads
+    /// `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` exactly as reqwest
+    /// does for the plain tier. That parity is deliberate: a self-host behind
+    /// a corporate proxy must not have this one tier bypass it.
+    #[cfg(feature = "impersonated")]
+    fn impersonated_fetcher_for_request(&self) -> CrwResult<Arc<dyn PageFetcher>> {
+        // Tier-present check FIRST, before the proxy branch: a config-disabled
+        // tier must stay disabled even when REQUEST_PROXY is set, or the pin
+        // would build a per-proxy client and fetch past the kill switch.
+        let Some(shared) = self.impersonated.as_ref() else {
+            return Err(CrwError::RendererError(
+                "the impersonated-http tier is not available in this build or config".into(),
+            ));
+        };
+        let Some(entry) = REQUEST_PROXY.try_with(|p| p.clone()).ok().flatten() else {
+            return Ok(shared.clone());
+        };
+        Self::cached_per_proxy_fetcher(&self.impersonated_client_cache, &entry, || {
+            Ok(Arc::new(impersonated::ImpersonatedFetcher::with_proxy(
+                entry.raw(),
+                std::time::Duration::from_millis(self.impersonated_timeout_ms),
+            )?) as Arc<dyn PageFetcher>)
+        })
+    }
+
+    /// Did the impersonated tier come back holding a WALL? This is the pin's
+    /// verdict, and the first half of the hop's.
+    ///
+    /// NOT `classify_js_attempt(..).acceptable`: that predicate also fails on
+    /// a body under [`Self::MIN_RENDERED_TEXT_LEN`] and on the soft
+    /// 404/410/500 statuses, so a pinned crawl would report every dead link as
+    /// "the response carries an anti-bot block", a false verdict on the wire.
+    ///
+    /// Nor the full `hard_block`: that includes
+    /// [`crw_extract::antibot::AntibotSignal::StructuralFailure`], which means
+    /// "thin or empty body", not "a vendor said no". It fires on every PDF
+    /// (this arm runs ahead of both PDF short-circuits, so `html` is empty by
+    /// construction) and on any sparse page. A hard BROWSER pin does not error
+    /// on those either: it returns the body with an actionable hint and errors
+    /// only on a real wall. This mirrors that contract, so the two pin kinds
+    /// answer the same shape the same way.
+    #[cfg(feature = "impersonated")]
+    fn impersonation_blocked(&self, result: &FetchResult) -> bool {
+        use crw_extract::antibot::AntibotSignal;
+        if matches!(
+            result.warning.as_deref(),
+            Some("cloudflare_mitigated") | Some("waf_challenge")
+        ) {
+            return true;
+        }
+        let class = self.classify_js_attempt(result);
+        is_hard_block_status(result.status_code)
+            || class.is_bot_wall
+            || class.vendor_block.is_some()
+            || detector::looks_like_cloudflare_challenge(&result.html)
+            || (class.antibot.signal.is_blocked()
+                && class.antibot.signal != AntibotSignal::StructuralFailure)
+    }
+
+    /// Accept predicate for the AUTO-CHAIN hop: may this response end the
+    /// chain here, with no browser tier ever running?
+    ///
+    /// Stricter than [`Self::impersonation_blocked`] on purpose, and stricter
+    /// than `acceptable` alone. `acceptable` was calibrated for POST-render
+    /// output from a browser tier; the hop feeds it PRE-render HTML, so on its
+    /// own it accepts any body with 50+ characters of visible text. A
+    /// TLS-gated SPA answers the impersonated client with its real server
+    /// HTML, which is a shell plus a nav and a cookie banner: comfortably past
+    /// 50 characters, carrying none of the content the page is about. Today
+    /// that URL reaches Chrome (the plain tier's wall triggers the ladder);
+    /// accepting it here would end the chain on a shell and bill it as a
+    /// success.
+    ///
+    /// So the hop additionally applies the auto arm's OWN JS-escalation
+    /// triggers to the hop body: if `needs_js_rendering` or the
+    /// thin-plus-executable-JS pair would have escalated this HTML, the hop is
+    /// a miss and the ladder runs exactly as it does today. The hop can
+    /// therefore only ever end a chain the ladder would also have ended.
+    #[cfg(feature = "impersonated")]
+    fn impersonation_accepted(&self, result: &FetchResult) -> bool {
+        if self.impersonation_blocked(result) || !self.classify_js_attempt(result).acceptable {
+            return false;
+        }
+        !detector::needs_js_rendering(&result.html)
+            && !(detector::looks_like_thin_html(&result.html)
+                && detector::warrants_browser_retry(&result.html))
+    }
+
+    /// `antibot::classify` behind the configured gate: the real classifier
+    /// when `[renderer.antibot]` is enabled, `none()` otherwise, so callers do
+    /// not each spell the conditional.
+    fn antibot_result(&self, status_code: u16, html: &str) -> crw_extract::antibot::AntibotResult {
+        if self.antibot.enabled {
+            crw_extract::antibot::classify(Some(status_code), html)
+        } else {
+            crw_extract::antibot::AntibotResult::none()
+        }
+    }
+
+    /// One Chrome-impersonated retry between the plain-HTTP tier and the
+    /// browser ladder. The caller fires it ONLY on wall-shaped triggers
+    /// (block body/headers or a hard status) or a transport error, never on
+    /// SPA/thin/empty shapes, and never when `is_fingerprint_vendor_wall`
+    /// says the wall needs JS. Returns the accepted result, or `None` to
+    /// continue exactly as today (ladder, then today's fallbacks).
+    #[cfg(feature = "impersonated")]
+    async fn try_impersonated_hop(
+        &self,
+        url: &str,
+        headers: &HashMap<String, String>,
+        deadline: crw_core::Deadline,
+        trigger: ImpersonatedTrigger,
+    ) -> Option<FetchResult> {
+        self.impersonated.as_ref()?;
+        // Budget split, mirroring the cloak-first arm's
+        // `CLOAK_FIRST_LADDER_RESERVE_MS`: the hop runs BEFORE the ladder on
+        // the SHARED request deadline, so without a cap a slow or futile hop
+        // (a tarpitting wall host is exactly this tier's population) drains
+        // the budget the browser tiers needed and turns a request that
+        // succeeds today into a Timeout. That is a scrape-success debit, and
+        // the success line is not negotiable. Half is the split: the hop is
+        // one HTTP request against the ladder's several, so half is generous
+        // to the hop and still leaves the ladder a real attempt.
+        //
+        // A reserve is only owed when there IS a ladder to protect. An
+        // HTTP-only deployment has nothing to fall through to, so it hands
+        // the hop the whole remaining budget (this is the deployment the
+        // tier helps most: it gets the wall fix with zero browsers).
+        let remaining = deadline.remaining();
+        if remaining < MIN_TIER_BUDGET {
+            return None;
+        }
+        let deadline = if self.js_renderers.is_empty() {
+            deadline
+        } else {
+            let share = remaining / 2;
+            if share < MIN_TIER_BUDGET {
+                return None;
+            }
+            crw_core::Deadline::now_plus(share)
+        };
+        // Every metric site in this function shares this label source, so a
+        // typo'd literal cannot fork the series.
+        let kind = RendererKind::ImpersonatedHttp;
+        let fetcher = match self.impersonated_fetcher_for_request() {
+            Ok(f) => f,
+            Err(e) => {
+                tracing::warn!(
+                    url,
+                    trigger = trigger.as_str(),
+                    "impersonated hop skipped: {e}"
+                );
+                metrics()
+                    .render_route_decision_total
+                    .with_label_values(&[kind.as_str(), "error"])
+                    .inc();
+                return None;
+            }
+        };
+        match fetcher.fetch(url, headers, None, deadline).await {
+            Ok(mut r) => {
+                if self.impersonation_accepted(&r) {
+                    r.credit_cost = credit_for(kind);
+                    r.render_decision = Some(RenderDecision::Failover {
+                        chain: vec![RendererKind::Http, kind],
+                        reason: match trigger {
+                            // Wall-shaped trigger maps to VendorBlock, the
+                            // ladder's convention for an anti-bot verdict;
+                            // `counts_for_promotion()` correctly excludes it.
+                            ImpersonatedTrigger::Wall => FailoverErrorKind::VendorBlock,
+                            ImpersonatedTrigger::Transport => FailoverErrorKind::NetworkError,
+                        },
+                    });
+                    metrics()
+                        .render_route_decision_total
+                        .with_label_values(&[kind.as_str(), "success"])
+                        .inc();
+                    Some(r)
+                } else {
+                    tracing::info!(
+                        url,
+                        trigger = trigger.as_str(),
+                        status_code = r.status_code,
+                        "impersonated hop still blocked; continuing to the ladder"
+                    );
+                    metrics()
+                        .render_route_decision_total
+                        .with_label_values(&[kind.as_str(), "blocked"])
+                        .inc();
+                    None
+                }
+            }
+            Err(e) => {
+                tracing::info!(
+                    url,
+                    trigger = trigger.as_str(),
+                    "impersonated hop failed: {e}"
+                );
+                metrics()
+                    .render_route_decision_total
+                    .with_label_values(&[kind.as_str(), "error"])
+                    .inc();
+                None
+            }
+        }
     }
 
     /// Pick a proxy from the configured rotator for `host` (honoring the
@@ -1243,6 +1690,101 @@ impl FallbackRenderer {
 
     pub fn js_renderer_names(&self) -> Vec<&str> {
         self.js_renderers.iter().map(|r| r.name()).collect()
+    }
+
+    /// Does the impersonated tier exist in THIS instance (feature + config)?
+    /// The pin-validation surfaces ask this; `js_renderer_names()` cannot
+    /// answer it, because the tier lives outside `js_renderers` by design.
+    /// Const false in a lean build.
+    pub fn has_impersonated_tier(&self) -> bool {
+        #[cfg(feature = "impersonated")]
+        {
+            self.impersonated.is_some()
+        }
+        #[cfg(not(feature = "impersonated"))]
+        {
+            false
+        }
+    }
+
+    /// The renderer names a request may pin on this instance: the JS ladder
+    /// plus, when present, the impersonated HTTP tier prepended. The single
+    /// vocabulary both pin-validation surfaces (crw-server `state.rs`,
+    /// crw-crawl `single.rs`) check against, so their 400 messages list the
+    /// real capability set uniformly instead of a special-case branch.
+    pub fn available_renderer_names(&self) -> Vec<&str> {
+        // No with_capacity(len + 1): the vec holds at most a handful of names,
+        // and an explicit size derived from `js_renderers.len()` trips CodeQL's
+        // uncontrolled-allocation query (the length is operator config, not
+        // request input, but the plain push/extend needs no hint at this size).
+        let mut names = Vec::new();
+        if self.has_impersonated_tier() {
+            names.push("impersonated-http");
+        }
+        names.extend(self.js_renderer_names());
+        names
+    }
+
+    /// The JS tiers the auto chain may enter on its own, in construction order.
+    ///
+    /// Drops the two tiers a name-pin would otherwise smuggle past a gate
+    /// `fetch_with_js` applies:
+    ///
+    /// * camoufox held out by `include_in_auto = false`: an internally chosen
+    ///   escalation must not override a deliberate opt-out;
+    /// * chrome_proxy under `auto_egress_escalation`, where the chain lifts it
+    ///   out of the ladder and holds it as a hard-block-gated, load-shed
+    ///   recovery arm. Pinning it by name skips that gate and puts a paid
+    ///   residential render on every page instead of the blocked ones.
+    ///
+    /// This is construction order, not the per-request order: `fetch_with_js`
+    /// reorders for a host the preference learner has promoted, and filters for
+    /// a screenshot. Callers that need one tier should express which one they
+    /// want rather than trusting position alone.
+    pub fn auto_ladder_names(&self) -> Vec<&str> {
+        self.js_renderers
+            .iter()
+            .map(|r| r.name())
+            .filter(|name| *name != "chrome_proxy" || !self.auto_egress_escalation)
+            .filter(|name| {
+                #[cfg(feature = "camoufox")]
+                {
+                    *name != "camoufox" || self.camoufox_in_auto
+                }
+                #[cfg(not(feature = "camoufox"))]
+                {
+                    let _ = name;
+                    true
+                }
+            })
+            .collect()
+    }
+
+    /// Which tier a post-LightPanda escalation should aim at, or `None` when
+    /// this pool has nothing above lightpanda and the escalation should be
+    /// skipped rather than dispatched.
+    ///
+    /// chrome first, so a pool that holds it behaves exactly as the old
+    /// hardcoded target did, including for a host the preference learner has
+    /// promoted to chrome. Otherwise the next tier in [`Self::auto_ladder_names`],
+    /// which is what makes the escalation work on a deployment that runs no
+    /// Chrome sidecar instead of failing on a pin the pool cannot satisfy.
+    ///
+    /// playwright is never chosen: it has no `RendererKind`, so a render on it
+    /// carries no breaker, no `renderDecision` and no `creditCost`. It stays
+    /// reachable through the auto chain and an explicit pin, as before.
+    pub fn lightpanda_escalation_target(&self) -> Option<&str> {
+        let ladder = self.auto_ladder_names();
+        ladder
+            .iter()
+            .copied()
+            .find(|name| *name == "chrome")
+            .or_else(|| {
+                ladder
+                    .iter()
+                    .copied()
+                    .find(|name| *name != "lightpanda" && *name != "playwright")
+            })
     }
 
     /// Whether this instance can actually capture a screenshot: at least one
@@ -1374,9 +1916,7 @@ impl FallbackRenderer {
         let _host_permit = if let Some(key) = host_key.as_deref() {
             let remaining = deadline.remaining();
             if remaining.is_zero() {
-                return Err(CrwError::Timeout(
-                    deadline.overrun().as_millis().max(1) as u64
-                ));
+                return Err(CrwError::Timeout(deadline.requested_ms()));
             }
             match tokio::time::timeout(
                 remaining,
@@ -1403,9 +1943,7 @@ impl FallbackRenderer {
                     Some(permit)
                 }
                 Err(_) => {
-                    return Err(CrwError::Timeout(
-                        deadline.overrun().as_millis().max(1) as u64
-                    ));
+                    return Err(CrwError::Timeout(deadline.requested_ms()));
                 }
             }
         } else {
@@ -1497,19 +2035,41 @@ impl FallbackRenderer {
                                     && !detector::looks_like_cloudflare_challenge(&r.html)
                                     // See the recovery arms: CF alone is not the
                                     // only wall this tier can fail to clear.
-                                    && !detector::looks_like_generic_bot_wall(&r.html)
+                                    && !detector::looks_like_generic_bot_wall(&r.html, r.truncated)
                                     && detector::looks_like_vendor_block(&r.html).is_none();
                                 // Ship only a fully-rendered body: a curl_cffi shell
                                 // that passes `arm_ok` but is thin still falls
                                 // through to chrome (RED-2).
                                 let ship_ok = arm_ok && !detector::looks_like_thin_html(&r.html);
                                 if !host.is_empty() {
-                                    let outcome = if arm_ok {
-                                        BreakerOutcome::Success
+                                    // A tier that returned an HTTP response we
+                                    // could inspect is not broken; the judgement
+                                    // below is about the PAGE, so it belongs to
+                                    // the page's host. `record_scoped_outcome`
+                                    // exists for exactly this and its doc says so,
+                                    // but only the leak-through arm used it: the
+                                    // other call sites wrote content verdicts into
+                                    // the global window, where `min_calls: 50` is
+                                    // reachable by one busy domain. Measured: after
+                                    // the correct SiteBlocked suppression only ~214
+                                    // lightpanda outcomes reached any window in 6h,
+                                    // and github.com alone contributed 38 of them,
+                                    // all failures. Success still records globally,
+                                    // so the ratio keeps an honest denominator.
+                                    if arm_ok {
+                                        self.breakers
+                                            .record_outcome(&host, kind, BreakerOutcome::Success)
+                                            .await;
                                     } else {
-                                        BreakerOutcome::RenderError
-                                    };
-                                    self.breakers.record_outcome(&host, kind, outcome).await;
+                                        self.breakers
+                                            .record_scoped_outcome(
+                                                &host,
+                                                kind,
+                                                None,
+                                                Some(BreakerOutcome::RenderError),
+                                            )
+                                            .await;
+                                    }
                                 }
                                 if self.latency_breakdown {
                                     tracing::info!(
@@ -1533,11 +2093,16 @@ impl FallbackRenderer {
                             }
                             Err(_e) => {
                                 if !host.is_empty() {
+                                    // A body the sidecar returned and we rejected
+                                    // is a page verdict, not a dead tier.
+                                    let global = (!is_cloak_content_verdict(&_e))
+                                        .then_some(BreakerOutcome::ConnectionError);
                                     self.breakers
-                                        .record_outcome(
+                                        .record_scoped_outcome(
                                             &host,
                                             kind,
-                                            BreakerOutcome::ConnectionError,
+                                            global,
+                                            Some(BreakerOutcome::ConnectionError),
                                         )
                                         .await;
                                 }
@@ -1561,6 +2126,98 @@ impl FallbackRenderer {
                 false
             }
         };
+
+        // Early pin arm for the impersonated HTTP tier: it must run BEFORE the
+        // `match effective` dispatch so an impersonated pin works whatever
+        // `renderJs` resolution says (the pin chooses a transport, not a JS
+        // render), and it never reaches `fetch_with_js`'s name filter.
+        // REQUEST_PROXY is honored via the warm per-proxy cache.
+        //
+        // The pin still runs the WALL verdict: a pinned result that carries a
+        // block surfaces as an error (the hard-pin "failures must surface"
+        // contract), never as a billed `userPinned` success, and the
+        // route-decision metric records "blocked", not "success". It does NOT
+        // run the auto-chain hop's accept gate: the pin has no ladder to fall
+        // through to, so a PDF, a 404 or a thin page must come back as the
+        // result it is, exactly as a hard browser pin returns its body.
+        if requested_renderer == Some("impersonated-http") {
+            #[cfg(feature = "impersonated")]
+            {
+                let kind = RendererKind::ImpersonatedHttp;
+                // Counted here because this arm returns ahead of
+                // `fetch_with_js`, which owns the metric for every other pin.
+                metrics()
+                    .user_pin_total
+                    .with_label_values(&[kind.as_str()])
+                    .inc();
+                let fetcher = match self.impersonated_fetcher_for_request() {
+                    Ok(f) => f,
+                    Err(e) => {
+                        metrics()
+                            .render_route_decision_total
+                            .with_label_values(&[kind.as_str(), "error"])
+                            .inc();
+                        return Err(e);
+                    }
+                };
+                let r = match fetcher.fetch(url, headers, wait_for_ms, deadline).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        metrics()
+                            .render_route_decision_total
+                            .with_label_values(&[kind.as_str(), "error"])
+                            .inc();
+                        return Err(e);
+                    }
+                };
+                if self.impersonation_blocked(&r) {
+                    tracing::warn!(
+                        url,
+                        status_code = r.status_code,
+                        "pinned impersonated-http result looks blocked; surfacing as an error"
+                    );
+                    metrics()
+                        .render_route_decision_total
+                        .with_label_values(&[kind.as_str(), "blocked"])
+                        .inc();
+                    return Err(CrwError::RendererError(
+                        "impersonated-http: the response carries an anti-bot block \
+                         (vendor wall class); the pinned tier refuses to bill it as a success"
+                            .into(),
+                    ));
+                }
+                let mut r = r;
+                // Same courtesy the hard BROWSER pin extends when its single
+                // tier comes back thin: the pin had no failover to run, so say
+                // so instead of returning sparse markdown under `success:true`
+                // with no explanation.
+                if r.content_type.as_deref() != Some("application/pdf")
+                    && !self.classify_js_attempt(&r).acceptable
+                {
+                    r.warnings.push(format!(
+                        "Pinned renderer '{}' returned little or no content. It executes no \
+                         JavaScript, so a client-rendered page will look empty here. Retry with \
+                         renderer=\"chrome\" or omit the renderer field for auto-failover.",
+                        kind.as_str(),
+                    ));
+                }
+                r.credit_cost = credit_for(kind);
+                r.render_decision = Some(RenderDecision::UserPinned { renderer: kind });
+                metrics()
+                    .render_route_decision_total
+                    .with_label_values(&[kind.as_str(), "success"])
+                    .inc();
+                return Ok(r);
+            }
+            #[cfg(not(feature = "impersonated"))]
+            {
+                return Err(CrwError::RendererError(
+                    "renderer \"impersonated-http\" requires the 'impersonated' feature, \
+                     but this build was compiled without it"
+                        .into(),
+                ));
+            }
+        }
 
         // A non-"auto" pinned renderer is a hard pin — failures must surface.
         let is_hard_pinned = matches!(requested_renderer, Some(name) if name != "auto");
@@ -1589,7 +2246,16 @@ impl FallbackRenderer {
                     .await
                 {
                     Ok(r) => r,
-                    Err(e) if !self.js_renderers.is_empty() => {
+                    // `UnsupportedContentType` is excluded on purpose: it means
+                    // the body is not a web page at all (a .docx ZIP, an image),
+                    // which no renderer can fix. Escalating one costs a full
+                    // lightpanda -> chrome -> camoufox climb (measured ~23s and a
+                    // Camoufox session) and still fails, with the precise content
+                    // type lost behind the ladder's generic "no usable content".
+                    Err(e)
+                        if !self.js_renderers.is_empty()
+                            && !matches!(e, CrwError::UnsupportedContentType(_)) =>
+                    {
                         tracing::info!(
                             url,
                             error = %e,
@@ -1667,7 +2333,8 @@ impl FallbackRenderer {
                     // preference; a `renderJs:true` caller asked for a browser
                     // and must be able to tell they did not get one, both to
                     // debug and because the request is billed either way.
-                    let is_auth_blocked = is_soft_block_status(http_result.status_code);
+                    let is_auth_blocked =
+                        soft_block_warrants_js(http_result.status_code, &http_result.html);
                     let started_at = std::time::Instant::now();
                     match self
                         .fetch_with_js(
@@ -1685,7 +2352,22 @@ impl FallbackRenderer {
                         // pixels), and an explicit renderer pin is a caller
                         // contract that forbids silent substitution. Both fail
                         // closed, matching the no-renderer arm directly above.
-                        Err(e) if screenshot_requested() || is_hard_pinned => Err(e),
+                        // The HTTP shell substitutes for a failed ladder so the
+                        // caller gets content instead of nothing. But when that
+                        // shell IS the wall the ladder just refused to clear,
+                        // returning it hands back exactly what every tier
+                        // rejected, as a billed success. Fail instead; a shell
+                        // that is not a wall still substitutes as before.
+                        Err(e)
+                            if screenshot_requested()
+                                || is_hard_pinned
+                                || detector::looks_like_generic_bot_wall(
+                                    &http_result.html,
+                                    http_result.truncated,
+                                ) =>
+                        {
+                            Err(e)
+                        }
                         Err(e) => {
                             if is_auth_blocked {
                                 tracing::error!(
@@ -1735,13 +2417,63 @@ impl FallbackRenderer {
                 // sites that reject reqwest's TLS/UA fingerprint succeed via a
                 // real Chromium navigation. Bench analysis: 10/147 false
                 // "unreachable" + 5/147 "http_502" map to this branch.
-                let mut result = match self
+                let fetched = self
                     .http_fetcher_for_request()?
                     .fetch(url, headers, None, deadline)
-                    .await
-                {
+                    .await;
+                // Chrome-impersonation hop on a TRANSPORT failure
+                // (fingerprint-shaped TLS rejection: the origin talks to
+                // browsers, not to reqwest), BEFORE the JS escalation below.
+                // When it returns None the match that follows is
+                // byte-identical to the pre-hop ladder. Suppressed for
+                // `UnsupportedContentType` for the same reason the escalation
+                // arm excludes it: no client turns a .docx into a page.
+                // `TargetUnreachable` (DNS / refused / blackholed connect) and
+                // the >50MB size-cap verdict are also excluded: a Chrome TLS
+                // fingerprint cannot fix either, and retrying would double the
+                // connect timeout or re-download the whole oversize body under
+                // a second client (possibly through a paid proxy).
+                // `Timeout` is excluded for the same reason: a stalled or
+                // tarpitting origin is slow to every client, so a second
+                // request under a Chrome fingerprint cannot make it fast. It
+                // would only spend the ladder's remaining budget re-learning
+                // that the origin is slow.
+                let fingerprint_shaped = |e: &CrwError| {
+                    !matches!(e, CrwError::UnsupportedContentType(_))
+                        && !matches!(e, CrwError::TargetUnreachable(_))
+                        && !matches!(e, CrwError::Timeout(_))
+                        && !matches!(e, CrwError::HttpError(m) if m.starts_with("Response too large"))
+                };
+                let fetched = match fetched {
+                    Err(e) if fingerprint_shaped(&e) => {
+                        #[cfg(feature = "impersonated")]
+                        if let Some(r) = self
+                            .try_impersonated_hop(
+                                url,
+                                headers,
+                                deadline,
+                                ImpersonatedTrigger::Transport,
+                            )
+                            .await
+                        {
+                            return Ok(r);
+                        }
+                        Err(e)
+                    }
+                    other => other,
+                };
+                let mut result = match fetched {
                     Ok(r) => r,
-                    Err(e) if !self.js_renderers.is_empty() => {
+                    // `UnsupportedContentType` is excluded on purpose: it means
+                    // the body is not a web page at all (a .docx ZIP, an image),
+                    // which no renderer can fix. Escalating one costs a full
+                    // lightpanda -> chrome -> camoufox climb (measured ~23s and a
+                    // Camoufox session) and still fails, with the precise content
+                    // type lost behind the ladder's generic "no usable content".
+                    Err(e)
+                        if !self.js_renderers.is_empty()
+                            && !matches!(e, CrwError::UnsupportedContentType(_)) =>
+                    {
                         tracing::info!(
                             url,
                             error = %e,
@@ -1806,11 +2538,11 @@ impl FallbackRenderer {
                     Some("waf_challenge") => !is_hard_pinned,
                     _ => false,
                 };
-                let is_generic_bot_wall = detector::looks_like_generic_bot_wall(&result.html);
-                let is_blocked = challenge_header_signal
-                    || detector::looks_like_cloudflare_challenge(&result.html)
-                    || is_generic_bot_wall;
-                let is_auth_blocked = is_soft_block_status(result.status_code);
+                let is_generic_bot_wall =
+                    detector::looks_like_generic_bot_wall(&result.html, result.truncated);
+                let is_cf_challenge = detector::looks_like_cloudflare_challenge(&result.html);
+                let is_blocked = challenge_header_signal || is_cf_challenge || is_generic_bot_wall;
+                let is_auth_blocked = soft_block_warrants_js(result.status_code, &result.html);
                 // Post-fetch thin-content trigger: HTTP returned 2xx but the
                 // body has effectively no extractable text. Catches sites whose
                 // SPA marker we don't recognize (no `id="root"`, no
@@ -1849,6 +2581,37 @@ impl FallbackRenderer {
                     && !matches!(result.status_code, 204..=206)
                     && is_html_like_content_type(result.content_type.as_deref())
                     && result.html.trim().is_empty();
+
+                // Chrome-impersonation hop (feature-gated): between the plain
+                // HTTP tier and the browser ladder, on WALL-shaped triggers
+                // only. Tier presence is the FIRST conjunct so a config-disabled
+                // tier pays none of the vendor-wall scans below. Never fires on
+                // needs_js / thin / empty shapes (impersonation cannot execute
+                // JS) and never when the wall is a fingerprint-vendor wall
+                // (Cloudflare managed challenge, DataDome, PerimeterX, Kasada,
+                // Imperva: those need JS no HTTP client can fake, so firing only
+                // burns budget before the ladder). Independent of js_renderers
+                // emptiness: an HTTP-only deployment gets the Amazon fix with
+                // zero browsers.
+                #[cfg(feature = "impersonated")]
+                if self.impersonated.is_some()
+                    && (is_blocked || is_hard_block_status(result.status_code))
+                    // `challenge_header_signal` joins the body-derived CF
+                    // check here: `cf-mitigated` / `x-amzn-waf-action` announce
+                    // a vendor challenge that needs JS, and the hop's own accept
+                    // gate rejects exactly those two markers, so firing on them
+                    // is a round trip that is rejected by construction.
+                    && !is_fingerprint_vendor_wall(
+                        is_cf_challenge || challenge_header_signal,
+                        detector::looks_like_vendor_block(&result.html),
+                        self.antibot_result(result.status_code, &result.html).signal,
+                    )
+                    && let Some(r) = self
+                        .try_impersonated_hop(url, headers, deadline, ImpersonatedTrigger::Wall)
+                        .await
+                {
+                    return Ok(r);
+                }
 
                 if !self.js_renderers.is_empty()
                     && (needs_js
@@ -1896,9 +2659,16 @@ impl FallbackRenderer {
                         .await
                     {
                         Ok(js_result) => Ok(js_result),
-                        Err(e) if is_hard_pinned => {
-                            // User explicitly pinned a renderer — surface the error
-                            // instead of silently returning the (likely useless) HTTP body.
+                        Err(e)
+                            if is_hard_pinned
+                                || detector::looks_like_generic_bot_wall(
+                                    &result.html,
+                                    result.truncated,
+                                ) =>
+                        {
+                            // Pinned: the caller's contract forbids substitution.
+                            // Wall: see the sibling arm — the shell is the very
+                            // thing the ladder rejected, so it is not a fallback.
                             Err(e)
                         }
                         Err(e) => {
@@ -1958,7 +2728,7 @@ impl FallbackRenderer {
         let text_len = html_body_text_len(&result.html);
         let is_placeholder = detector::looks_like_loading_placeholder(&result.html);
         let failed_render = detector::looks_like_failed_render(&result.html);
-        let is_bot_wall = detector::looks_like_generic_bot_wall(&result.html);
+        let is_bot_wall = detector::looks_like_generic_bot_wall(&result.html, result.truncated);
         let vendor_block = detector::looks_like_vendor_block(&result.html);
         // Size-independent Cloudflare interstitial check: modern managed
         // challenges are 100-300KB with the challenge marker deep in the body,
@@ -1970,15 +2740,10 @@ impl FallbackRenderer {
             result.status_code,
             401 | 403 | 404 | 405 | 406 | 410 | 412 | 429 | 451 | 500 | 503
         );
-        let antibot = if self.antibot.enabled {
-            crw_extract::antibot::classify(Some(result.status_code), &result.html)
-        } else {
-            crw_extract::antibot::AntibotResult::none()
-        };
+        let antibot = self.antibot_result(result.status_code, &result.html);
         let antibot_blocked = self.antibot.escalate_in_failover && antibot.signal.is_blocked();
         // Egress-recoverable hard-block subset (drives the gated chrome_proxy arm).
-        let hard_block = matches!(result.status_code, 401 | 403 | 429 | 503)
-            || (520..=530).contains(&result.status_code)
+        let hard_block = is_hard_block_status(result.status_code)
             || is_bot_wall
             || vendor_block.is_some()
             || cf_challenge
@@ -2149,6 +2914,31 @@ impl FallbackRenderer {
                 .await;
         }
 
+        // Log the errored legs on the path where NEITHER leg was accepted. Both
+        // accept branches above return before reaching here, so a leg that
+        // errored while the other won is still not logged; that case is covered
+        // by neither this nor the serial loop, and is left alone deliberately
+        // because it does not affect the request's outcome.
+        //
+        // This function emitted no tracing at all, which is why a hedge that
+        // lost both legs was invisible: 12h of production held 190 budget-skip
+        // errors against only 104 `JS renderer failed` lines, so most failures
+        // had no tier logged anywhere. The serial loop cannot cover for it. By
+        // the time control returns, the hedge has spent the shared deadline and
+        // every serial tier is skipped on the budget floor.
+        for (kind, res) in [
+            (RendererKind::Lightpanda, &lp_res),
+            (RendererKind::Chrome, &ch_res),
+        ] {
+            if let Some(Err(e)) = res {
+                // WARN to match the serial loop's `JS renderer failed`, which is
+                // the identical event. At INFO an operator filtering on WARN
+                // would see serial tier failures and not hedge ones, which is
+                // the same blind spot one level up.
+                tracing::warn!(renderer = kind.as_str(), "hedge leg failed: {e}");
+            }
+        }
+
         // Rule B: best-thin = richest HTML among completed Ok results.
         let thin = [lp_res, ch_res]
             .into_iter()
@@ -2161,8 +2951,10 @@ impl FallbackRenderer {
                 saw_hard_block,
                 saw_unrecoverable_wall,
             ))),
-            // Both tiers errored — let the caller fall back to serial for its
-            // richer error handling rather than inventing an error here.
+            // Both tiers errored. The caller falls back to the serial loop,
+            // which will skip every tier on the spent budget and report
+            // `Timeout(requested_ms)`. That status is preserved deliberately;
+            // the legs' real causes are on the `warn!` lines above.
             None => Ok(None),
         }
     }
@@ -2206,7 +2998,13 @@ impl FallbackRenderer {
             } else {
                 BreakerOutcome::RenderError
             };
-            self.breakers.record_outcome(host, k, outcome).await;
+            // Host-scoped: this whole function is the thin/blocked verdict, i.e.
+            // a judgement about the page rather than about the tier. Same rule
+            // the serial thin arm now applies, which is what keeps the hedge
+            // provably equivalent to serial.
+            self.breakers
+                .record_scoped_outcome(host, k, None, Some(outcome))
+                .await;
             if k == RendererKind::Lightpanda {
                 let err_kind = if cls.is_status_blocked || cls.is_bot_wall || cls.antibot_blocked {
                     FailoverErrorKind::AntibotBlock
@@ -2216,7 +3014,12 @@ impl FallbackRenderer {
                 let _ = self.preferences.record_failure(host, &err_kind).await;
             }
         }
-        // Thin attempt → leave the probe guard armed (drops as a no-op).
+        // Thin attempt: leave the probe guard armed. Its Drop calls
+        // `cancel_probe`, and `record_scoped_outcome` above already cancelled the
+        // global probe for the tier it was handed `None` for, so the global side
+        // is cancelled twice. Safe (`saturating_sub`, and `lazy_evaluate` clamps
+        // `admitted` to `max_probes`) but not the no-op this comment used to
+        // claim: the worst case is a half-open tier admitting one extra probe.
         let _ = guard;
     }
 
@@ -2458,7 +3261,7 @@ impl FallbackRenderer {
             // were actually invoked.
             let remaining = deadline.remaining();
             if remaining < MIN_TIER_BUDGET {
-                tracing::debug!(
+                tracing::info!(
                     renderer = renderer.name(),
                     remaining_ms = remaining.as_millis() as u64,
                     "budget below minimum tier budget, skipping renderer"
@@ -2478,11 +3281,16 @@ impl FallbackRenderer {
                 // unconditionally for the same reason: `get_or_insert_with` would let an
                 // earlier tier's `RendererError` survive and map to 500 instead of 504.
                 //
-                // Report the budget the tier would have had, matching what the CDP tier
-                // reports when invoked and clamped (`Timeout after 5ms`). `overrun()` is
-                // 0 whenever the deadline has not actually expired — the common case
-                // here (1-499ms left).
-                last_error = Some(CrwError::Timeout(remaining.as_millis().max(1) as u64));
+                // Report the REQUESTED budget, not `remaining`. `remaining` is by
+                // definition below MIN_TIER_BUDGET on this branch, and in production it
+                // is ~0, so it rendered as the literal `Timeout after 1ms`: 190 times
+                // in 12h against 104 tiers that actually ran. That number described no
+                // real event, because the preceding CDP tier clamps to `deadline.remaining()`
+                // with no reserve, so it had already spent the budget (observed clamps:
+                // 19239ms, 23348ms, 27932ms, 29335ms). A caller given 30s was told its
+                // request timed out after 1ms, which is what `Deadline::requested_ms`
+                // exists to prevent.
+                last_error = Some(CrwError::Timeout(deadline.requested_ms()));
                 continue;
             }
 
@@ -2514,7 +3322,7 @@ impl FallbackRenderer {
             // (see `ProbeGuard::drop`), so the breaker is left as we found it.
             let remaining = deadline.remaining();
             if remaining < MIN_TIER_BUDGET {
-                tracing::debug!(
+                tracing::info!(
                     renderer = renderer.name(),
                     remaining_ms = remaining.as_millis() as u64,
                     "budget drained while acquiring breaker permit, skipping renderer"
@@ -2525,7 +3333,9 @@ impl FallbackRenderer {
                         .with_label_values(&[k.as_str(), "budgetSkipped"])
                         .inc();
                 }
-                last_error = Some(CrwError::Timeout(remaining.as_millis().max(1) as u64));
+                // Same reasoning as the floor above: report the requested budget,
+                // never the sub-minimum remainder.
+                last_error = Some(CrwError::Timeout(deadline.requested_ms()));
                 continue;
             }
 
@@ -2574,7 +3384,8 @@ impl FallbackRenderer {
                     let text_len = html_body_text_len(&result.html);
                     let is_placeholder = detector::looks_like_loading_placeholder(&result.html);
                     let failed_render = detector::looks_like_failed_render(&result.html);
-                    let is_bot_wall = detector::looks_like_generic_bot_wall(&result.html);
+                    let is_bot_wall =
+                        detector::looks_like_generic_bot_wall(&result.html, result.truncated);
                     let vendor_block = detector::looks_like_vendor_block(&result.html);
                     // Size-independent Cloudflare interstitial check (see
                     // `classify_js_attempt`): large managed-challenge pages evade
@@ -2609,8 +3420,7 @@ impl FallbackRenderer {
                     if is_fingerprint_vendor_wall(cf_challenge, vendor_block, antibot.signal) {
                         saw_unrecoverable_wall = true;
                     }
-                    if matches!(result.status_code, 401 | 403 | 429 | 503)
-                        || (520..=530).contains(&result.status_code)
+                    if is_hard_block_status(result.status_code)
                         || is_bot_wall
                         || vendor_block.is_some()
                         || cf_challenge
@@ -2727,8 +3537,7 @@ impl FallbackRenderer {
                         // HTTP-200 datacenter ban. Mirrors `JsAttemptClass::
                         // hard_block`, which deliberately omits 404/405/406/410/
                         // 412/451/500 — those are not site-side blocks.
-                        let site_blocked = matches!(result.status_code, 401 | 403 | 429 | 503)
-                            || (520..=530).contains(&result.status_code)
+                        let site_blocked = is_hard_block_status(result.status_code)
                             || is_bot_wall
                             || vendor_block.is_some()
                             || cf_challenge
@@ -2740,7 +3549,13 @@ impl FallbackRenderer {
                             site_blocked && self.has_recovery_tier,
                             &attempt_ctx,
                         );
-                        self.breakers.record_outcome(&host, k, outcome).await;
+                        // Host-scoped: the tier answered, and this is a verdict on
+                        // the body it returned. `SiteBlocked` was already ignored
+                        // globally; a thin body that is NOT blocked was not, and
+                        // that gap is what a single hard domain filled.
+                        self.breakers
+                            .record_scoped_outcome(&host, k, None, Some(outcome))
+                            .await;
                         if k == RendererKind::Lightpanda
                             && let Some(target) =
                                 self.preferences.record_failure(&host, &err_kind).await
@@ -2922,12 +3737,33 @@ impl FallbackRenderer {
                     last_failover_reason = Some(err_kind.clone());
                     if let Some(k) = trackable {
                         let was_timeout = matches!(e, CrwError::Timeout(_));
-                        // No `site_blocked`: reaching this arm means the renderer
-                        // itself errored (no response to inspect), which is a
-                        // genuine tier signal the breaker should keep learning from.
+                        // Reaching this arm means the renderer errored with no
+                        // response to inspect. That used to be read as proof the
+                        // TIER is sick, and the outcome went to the global window
+                        // as well as the host one. It is not proof: a dead origin
+                        // produces exactly the same shape. Six hours of production
+                        // held 24 net::ERR_ABORTED, 10 PeerFailedVerification,
+                        // 5 ERR_CERT_DATE_INVALID, 3 ERR_CONNECTION_RESET,
+                        // 2 ERR_CONNECTION_REFUSED and 2 CouldntConnect, every one
+                        // of them the target's fault and every one advancing the
+                        // global window. Two of the four observed global trips came
+                        // from here, with the cause logged 0.6ms and 0.2ms earlier.
+                        //
+                        // An origin failure says nothing about this tier, because
+                        // every tier egressing from this box sees the same thing.
+                        // That is the same reasoning `SiteBlocked` already rests
+                        // on, and `record_scoped_outcome` exists for exactly it.
+                        //
+                        // The Timeout arm is excluded deliberately: a hung CDP pool
+                        // also times out, and that IS a tier signal. It is what
+                        // still catches a renderer that is genuinely down.
                         let outcome =
                             classify_outcome(false, false, was_timeout, false, &attempt_ctx);
-                        self.breakers.record_outcome(&host, k, outcome).await;
+                        let global =
+                            (!(is_origin_fault_for_breaker(&e) && !was_timeout)).then_some(outcome);
+                        self.breakers
+                            .record_scoped_outcome(&host, k, global, Some(outcome))
+                            .await;
                         if k == RendererKind::Lightpanda {
                             let _ = self.preferences.record_failure(&host, &err_kind).await;
                         }
@@ -3128,9 +3964,17 @@ impl FallbackRenderer {
             {
                 let _ = cloak_attempted;
                 let _ = self.cloak_recover_on_cf;
+                let _ = self.cloak_after_egress;
                 false
             }
         };
+        // Set by the auto-egress arm when its OWN body is a Cloudflare
+        // challenge. That is the case `route_to_cloak` structurally cannot see:
+        // it is decided from the ladder's body, above, and on an origin that
+        // WAF-blocks datacenter IPs the challenge only appears once the request
+        // comes from a residential exit.
+        #[cfg(feature = "cloak")]
+        let mut arm_uncovered_cf = false;
         if let Some(arm) = auto_egress_arm {
             let kind = RendererKind::ChromeProxy;
             // chrome_proxy is default-Chrome + residential IP: it recovers
@@ -3210,19 +4054,99 @@ impl FallbackRenderer {
                         // being larger than the ladder's thin result, replaces it.
                         // CF is checked too: a managed challenge is 100-300KB and
                         // evades the size-capped vendor detector.
+                        // Hoisted out of the `&&` chain below rather than read
+                        // off it: `r_ok` short-circuits, and the CF check was
+                        // its LAST term, so a small challenge shell (which
+                        // carries "Enable JavaScript and cookies to continue",
+                        // verbatim in the generic-wall phrase list) exits at
+                        // `looks_like_generic_bot_wall` and never reaches it.
+                        // Reading the verdict off `!r_ok` instead would be
+                        // worse: that is true for a DataDome shell, a vendor
+                        // wall, a placeholder and anything under the text
+                        // floor, and would buy every one of them a cold
+                        // interactive solve.
+                        let r_cf_challenge = detector::looks_like_cloudflare_challenge(&r.html);
                         let r_ok = r_text >= Self::MIN_RENDERED_TEXT_LEN
                             && detector::looks_like_failed_render(&r.html).is_none()
                             && !detector::looks_like_loading_placeholder(&r.html)
-                            && !detector::looks_like_generic_bot_wall(&r.html)
+                            && !detector::looks_like_generic_bot_wall(&r.html, r.truncated)
                             && detector::looks_like_vendor_block(&r.html).is_none()
-                            && !detector::looks_like_cloudflare_challenge(&r.html);
+                            && !r_cf_challenge;
+                        // The challenge this arm uncovered is the ONLY thing
+                        // that can open the cloak gate below. Set under cfg so
+                        // the lean build neither binds nor assigns it.
+                        #[cfg(feature = "cloak")]
+                        {
+                            if r_cf_challenge {
+                                arm_uncovered_cf = true;
+                                // Counted whether or not the flag is on, so the
+                                // prod-wide arrival rate of this shape is readable
+                                // on real traffic BEFORE the route is enabled.
+                                metrics()
+                                    .render_route_decision_total
+                                    .with_label_values(&[
+                                        RendererKind::Cloak.as_str(),
+                                        "afterEgressEligible",
+                                    ])
+                                    .inc();
+                            }
+                        }
                         if !host.is_empty() {
-                            let outcome = if r_ok {
-                                BreakerOutcome::Success
+                            // Same split as the other content verdicts: success
+                            // globally, the page judgement host-only. This arm had
+                            // no SiteBlocked path at all, so a wall it could not
+                            // clear was booked as a renderer fault unconditionally.
+                            if r_ok {
+                                self.breakers
+                                    .record_outcome(&host, kind, BreakerOutcome::Success)
+                                    .await;
                             } else {
-                                BreakerOutcome::RenderError
-                            };
-                            self.breakers.record_outcome(&host, kind, outcome).await;
+                                // A wall is not a renderer fault. `SiteBlocked`
+                                // exists for exactly this (see `breaker.rs`: an
+                                // anti-bot wall, a vendor block or a Cloudflare
+                                // interstitial "says nothing about tier
+                                // health") and is the one outcome that neither
+                                // fails nor advances the window.
+                                //
+                                // Load-bearing rather than tidiness: now that
+                                // the challenge this arm uncovers opens the
+                                // cloak gate, booking it `RenderError` would
+                                // open the ChromeProxy host breaker after ~50
+                                // walled pages (min_calls 50, failure rate
+                                // 0.80). `arm_wanted` would go false, the arm
+                                // would stop firing, and the challenge would
+                                // stop being uncovered: the recovery would
+                                // switch itself off on exactly the hosts it
+                                // exists for, and the better it worked the
+                                // faster it would happen.
+                                // Only the CF-challenge shape, and only while the
+                                // flag routes it onward: a DataDome or PerimeterX
+                                // wall must still open the ChromeProxy host breaker
+                                // after 50 calls (cloak never fires for those), or a
+                                // crawl of such a host pays ladder + 20s residential
+                                // Chrome on every page instead of 50. With the flag
+                                // off this is the same RenderError call as before.
+                                let cf_routed_onward = {
+                                    #[cfg(feature = "cloak")]
+                                    {
+                                        r_cf_challenge
+                                            && self.cloak_after_egress
+                                            && self.cloak_arm.is_some()
+                                    }
+                                    #[cfg(not(feature = "cloak"))]
+                                    {
+                                        false
+                                    }
+                                };
+                                let verdict = if cf_routed_onward {
+                                    BreakerOutcome::SiteBlocked
+                                } else {
+                                    BreakerOutcome::RenderError
+                                };
+                                self.breakers
+                                    .record_scoped_outcome(&host, kind, None, Some(verdict))
+                                    .await;
+                            }
                         }
                         // best-result-wins vs the ladder's thin_result: ONLY take
                         // the proxy result if it is content-OK (red line: a thin/
@@ -3249,8 +4173,21 @@ impl FallbackRenderer {
                     }
                     Err(e) => {
                         if !host.is_empty() {
+                            // Same split as the cloak-first arm: a body the tier
+                            // returned and we rejected is the page's verdict, an
+                            // unreachable sidecar or proxy is ours. The predicate
+                            // matches only cloak's own content messages, so this
+                            // arm keeps recording a real transport failure
+                            // globally.
+                            let global = (!is_cloak_content_verdict(&e))
+                                .then_some(BreakerOutcome::ConnectionError);
                             self.breakers
-                                .record_outcome(&host, kind, BreakerOutcome::ConnectionError)
+                                .record_scoped_outcome(
+                                    &host,
+                                    kind,
+                                    global,
+                                    Some(BreakerOutcome::ConnectionError),
+                                )
                                 .await;
                         }
                         if self.latency_breakdown {
@@ -3271,8 +4208,23 @@ impl FallbackRenderer {
         // `cloak_sem` (non-blocking); pre-fire read-only breaker check; and
         // best-result-wins IDENTICAL to the chrome_proxy arm above so an Err/thin
         // cloak result never turns the baseline CF-block into Ok(empty).
+        //
+        // Second entry (`cloak_after_egress`, default off): the auto-egress arm
+        // uncovered a challenge the ladder could not see, because the origin
+        // WAF-blocks datacenter IPs and only serves the challenge to the
+        // residential exit. `!cloak_attempted` is repeated here deliberately: it
+        // is a conjunct INSIDE `route_to_cloak`, so an `||` that omitted it would
+        // let a cloak-first request fire a second permit and a second cold solve
+        // on the same page.
         #[cfg(feature = "cloak")]
-        if route_to_cloak && let Some(arm) = &self.cloak_arm {
+        let cloak_after_egress_route = arm_uncovered_cf
+            && self.cloak_after_egress
+            && self.cloak_arm.is_some()
+            && !cloak_attempted;
+        #[cfg(feature = "cloak")]
+        if (route_to_cloak || cloak_after_egress_route)
+            && let Some(arm) = &self.cloak_arm
+        {
             let kind = RendererKind::Cloak;
             let floor = std::time::Duration::from_millis(crw_core::config::CLOAK_ARM_FLOOR_MS);
             let deadline_ok = deadline.remaining() >= floor;
@@ -3307,16 +4259,44 @@ impl FallbackRenderer {
                 // needs ~21-40s regardless of how little of the shared deadline
                 // is left. Reuses the shared deadline unchanged otherwise (byte
                 // identical to today when it still clears the floor).
-                let arm_deadline = if deadline_ok {
+                // The fresh budget is the larger of the constant and the
+                // configured cloak tier timeout, so `CLOAK_TIMEOUT_MS` is a
+                // real knob here. And it is taken whenever the SHARED
+                // remainder cannot fit a whole mint, not only under the 24s
+                // floor: the sidecar refuses to start a mint it cannot finish
+                // (its guard is sized to echo + launch + solve + close), so a
+                // shared remainder in the band between the floor and a full
+                // mint would hand it a budget it declines, where a remainder
+                // under the floor already gets a full fresh one. That band
+                // would be strictly worse than being under the floor.
+                let fresh_budget =
+                    std::time::Duration::from_millis(crw_core::config::CLOAK_ARM_RECOVER_BUDGET_MS)
+                        .max(
+                            self.tier_timeouts
+                                .get(&RendererKind::Cloak)
+                                .copied()
+                                .unwrap_or_default(),
+                        );
+                let arm_deadline = if deadline.remaining() >= fresh_budget {
                     deadline
                 } else {
-                    crw_core::Deadline::now_plus(std::time::Duration::from_millis(
-                        crw_core::config::CLOAK_ARM_RECOVER_BUDGET_MS,
-                    ))
+                    crw_core::Deadline::now_plus(fresh_budget)
                 };
                 metrics()
                     .render_route_decision_total
-                    .with_label_values(&[kind.as_str(), "fired"])
+                    .with_label_values(&[
+                        kind.as_str(),
+                        // Split so the new entry is measurable on its own: the
+                        // whole reason this change exists is that a "cloak
+                        // fired" counter could not tell anyone WHICH route fired,
+                        // and production had been serving zero cloak requests
+                        // without that being visible.
+                        if cloak_after_egress_route {
+                            "firedAfterEgress"
+                        } else {
+                            "fired"
+                        },
+                    ])
                     .inc();
                 let entry = self.pick_proxy_for_url(url);
                 let attempt = REQUEST_PROXY
@@ -3331,15 +4311,27 @@ impl FallbackRenderer {
                             // Same gap as the chrome_proxy arm: the stealth tier
                             // clears CF, but a DataDome / generic ban shell it
                             // cannot clear would otherwise ship as content.
-                            && !detector::looks_like_generic_bot_wall(&r.html)
+                            && !detector::looks_like_generic_bot_wall(&r.html, r.truncated)
                             && detector::looks_like_vendor_block(&r.html).is_none();
                         if !host.is_empty() {
-                            let outcome = if r_ok {
-                                BreakerOutcome::Success
+                            // Same split as the other content verdicts: success
+                            // globally, the page judgement host-only. This arm had
+                            // no SiteBlocked path at all, so a wall it could not
+                            // clear was booked as a renderer fault unconditionally.
+                            if r_ok {
+                                self.breakers
+                                    .record_outcome(&host, kind, BreakerOutcome::Success)
+                                    .await;
                             } else {
-                                BreakerOutcome::RenderError
-                            };
-                            self.breakers.record_outcome(&host, kind, outcome).await;
+                                self.breakers
+                                    .record_scoped_outcome(
+                                        &host,
+                                        kind,
+                                        None,
+                                        Some(BreakerOutcome::RenderError),
+                                    )
+                                    .await;
+                            }
                         }
                         if r_ok {
                             metrics()
@@ -3352,6 +4344,17 @@ impl FallbackRenderer {
                                 Some(prev) => r.html.len() > prev.html.len(),
                                 None => true,
                             };
+                        // Ungated, host-only (these paths can be person names
+                        // and stdout leaves the box): the one line `docker logs`
+                        // needs to tell WHICH route fired and whether it won.
+                        // The metric above cannot say that per request.
+                        tracing::info!(
+                            host = %host,
+                            route = if cloak_after_egress_route { "afterEgress" } else { "ladder" },
+                            ok = r_ok,
+                            consumed = better,
+                            "cloak arm result"
+                        );
                         if self.latency_breakdown {
                             tracing::info!(
                                 target: "latency_breakdown",
@@ -3366,10 +4369,29 @@ impl FallbackRenderer {
                     }
                     Err(e) => {
                         if !host.is_empty() {
+                            // Same split as the cloak-first arm: a body the tier
+                            // returned and we rejected is the page's verdict, an
+                            // unreachable sidecar or proxy is ours. The predicate
+                            // matches only cloak's own content messages, so this
+                            // arm keeps recording a real transport failure
+                            // globally.
+                            let global = (!is_cloak_content_verdict(&e))
+                                .then_some(BreakerOutcome::ConnectionError);
                             self.breakers
-                                .record_outcome(&host, kind, BreakerOutcome::ConnectionError)
+                                .record_scoped_outcome(
+                                    &host,
+                                    kind,
+                                    global,
+                                    Some(BreakerOutcome::ConnectionError),
+                                )
                                 .await;
                         }
+                        tracing::info!(
+                            host = %host,
+                            route = if cloak_after_egress_route { "afterEgress" } else { "ladder" },
+                            error = %e,
+                            "cloak arm result (error)"
+                        );
                         if self.latency_breakdown {
                             tracing::info!(
                                 target: "latency_breakdown",
@@ -3413,6 +4435,27 @@ impl FallbackRenderer {
                     reason,
                 );
                 result.warnings.push(hint);
+            }
+            // A wall no tier could clear is not content. Every tier already
+            // classified it — that verdict is exactly why the result landed in
+            // `thin_result` instead of being accepted — and this was the one
+            // place that discarded it: the interstitial went back stamped with a
+            // page credit under `success: true`, so the caller paid for
+            // "Checking your browser" and an agent read it as the page.
+            //
+            // Scoped deliberately to the generic phrase-list wall. A CF
+            // challenge or a named vendor shell keeps shipping as a thin result:
+            // those have their own recovery arms (cloak, chrome_proxy) that read
+            // the body back, and `cloak_recover_on_cf_false_skips_arm_on_exhausted_deadline`
+            // pins that shape. A genuinely thin but real page still ships too,
+            // because returning the best available body is the point of this
+            // tail; the recall invariant depends on that staying true.
+            if detector::looks_like_generic_bot_wall(&result.html, result.truncated) {
+                return Err(CrwError::HttpError(format!(
+                    "blocked by an anti-bot wall that none of the {} renderer tier(s) \
+                     attempted could clear",
+                    chain.len().max(1),
+                )));
             }
             Ok(result)
         } else {
@@ -3528,10 +4571,47 @@ mod tests {
     }
 
     fn base_cfg(mode: RendererMode) -> RendererConfig {
-        RendererConfig {
+        let mut cfg = RendererConfig {
             mode,
             ..Default::default()
-        }
+        };
+        // Unit tests override `r.impersonated` with mocks anyway; building a
+        // REAL wreq client per make_renderer_with_mocks call (the default is
+        // enabled=true) multiplied btls clients across the parallel suite and
+        // made the plain-tier loopback fetches flake with transient connect
+        // errors under load. The tier-present default is asserted separately
+        // in `new_default_config_constructs_impersonated_tier`.
+        cfg.impersonated.enabled = false;
+        cfg
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[test]
+    fn new_default_config_constructs_impersonated_tier() {
+        // Production default: the tier is ON in any feature-on build, no
+        // config section needed.
+        let r = FallbackRenderer::new(
+            &RendererConfig::default(),
+            "crw-test",
+            None,
+            &StealthConfig::default(),
+        )
+        .unwrap();
+        assert!(r.has_impersonated_tier());
+        assert_eq!(
+            r.available_renderer_names().first(),
+            Some(&"impersonated-http")
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[test]
+    fn impersonated_disabled_by_config_leaves_no_tier() {
+        let mut cfg = RendererConfig::default();
+        cfg.impersonated.enabled = false;
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap();
+        assert!(!r.has_impersonated_tier());
+        assert!(!r.available_renderer_names().contains(&"impersonated-http"));
     }
 
     #[test]
@@ -3629,6 +4709,127 @@ mod tests {
             r.js_renderer_names(),
             vec!["lightpanda", "chrome", "chrome_proxy"]
         );
+    }
+
+    /// The escalation after a thin LightPanda body picks the first non-lightpanda
+    /// entry of `auto_ladder_names`. Pinning a fixed name instead dead-ends on any
+    /// pool that does not hold it, so these four shapes are what that choice has
+    /// to get right.
+    #[cfg(feature = "cdp")]
+    #[test]
+    fn lightpanda_escalation_target_picks_a_tier_the_pool_actually_holds() {
+        let ladder = |cfg: &RendererConfig| {
+            let r =
+                FallbackRenderer::new(cfg, "crw-test", None, &StealthConfig::default()).unwrap();
+            r.lightpanda_escalation_target().map(str::to_string)
+        };
+        let lp = || {
+            Some(CdpEndpoint {
+                ws_url: "ws://127.0.0.1:9222/".into(),
+            })
+        };
+        let ep = |p: &str| {
+            Some(CdpEndpoint {
+                ws_url: format!("ws://127.0.0.1:{p}/"),
+            })
+        };
+
+        // Production shape: chrome present, so the target is unchanged.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                chrome: ep("9223"),
+                chrome_proxy: ep("9224"),
+                ..Default::default()
+            }),
+            Some("chrome".to_string())
+        );
+
+        // No chrome sidecar: the escalation must reach the tier that IS configured
+        // instead of failing on a pin the pool cannot satisfy.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                chrome_proxy: ep("9224"),
+                ..Default::default()
+            }),
+            Some("chrome_proxy".to_string())
+        );
+        // playwright is untracked (no `RendererKind`), so it is not a target.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                playwright: ep("9225"),
+                ..Default::default()
+            }),
+            None
+        );
+
+        // Nothing stronger than lightpanda: no target, so no unsatisfiable pin.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                ..Default::default()
+            }),
+            None
+        );
+
+        // chrome stays the first choice even when it is not first in construction
+        // order, so a pool that already reached chrome keeps reaching chrome.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                playwright: ep("9225"),
+                chrome: ep("9223"),
+                ..Default::default()
+            }),
+            Some("chrome".to_string())
+        );
+
+        // Under auto_egress_escalation the chain lifts chrome_proxy out of the
+        // ladder and gates it behind a hard block, so it must not become the
+        // escalation target: pinning it by name would skip that gate and put a
+        // paid residential render on every thin page.
+        assert_eq!(
+            ladder(&RendererConfig {
+                mode: RendererMode::Auto,
+                lightpanda: lp(),
+                chrome_proxy: ep("9224"),
+                auto_egress_escalation: true,
+                ..Default::default()
+            }),
+            None
+        );
+    }
+
+    /// A camoufox held out of the auto chain is constructed and pinnable, but an
+    /// internally chosen escalation must not reach it: naming it bypasses the
+    /// exclusion, which would override a deliberate `include_in_auto = false`.
+    #[cfg(all(feature = "cdp", feature = "camoufox"))]
+    #[test]
+    fn auto_ladder_names_respects_the_camoufox_opt_out() {
+        let with_lp = |include_in_auto: bool| {
+            let mut cfg = camoufox_cfg(RendererMode::Auto, include_in_auto);
+            cfg.lightpanda = Some(CdpEndpoint {
+                ws_url: "ws://127.0.0.1:9222/".into(),
+            });
+            FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap()
+        };
+
+        let held_out = with_lp(false);
+        assert!(
+            held_out.js_renderer_names().contains(&"camoufox"),
+            "the tier is still constructed so an explicit pin can reach it"
+        );
+        assert_eq!(held_out.auto_ladder_names(), vec!["lightpanda"]);
+
+        let in_chain = with_lp(true);
+        assert_eq!(in_chain.auto_ladder_names(), vec!["lightpanda", "camoufox"]);
     }
 
     /// The HTTP tier decodes every non-PDF body as HTML regardless of its
@@ -3779,6 +4980,11 @@ mod tests {
         OkStatus(u16, String),
         Err(String),
         Timeout,
+        /// Panics if fetched: proves a tier was NEVER consulted. Only the
+        /// `impersonated` routing tests use it, so allow dead code in the
+        /// lean build where those tests are cfg'd out.
+        #[cfg_attr(not(feature = "impersonated"), allow(dead_code))]
+        Panic(&'static str),
     }
 
     #[async_trait::async_trait]
@@ -3795,6 +5001,7 @@ mod tests {
                 MockBehavior::OkStatus(s, html) => (*s, html.clone()),
                 MockBehavior::Err(msg) => return Err(CrwError::RendererError(msg.clone())),
                 MockBehavior::Timeout => return Err(CrwError::Timeout(1)),
+                MockBehavior::Panic(msg) => panic!("{msg}"),
             };
             Ok(FetchResult {
                 url: url.to_string(),
@@ -4018,6 +5225,272 @@ mod tests {
         );
     }
 
+    /// The cloak tier's own `Err` messages must split into page verdicts and tier
+    /// faults, or the length floor on its accept arm quietly relocates the
+    /// dead-origin case from a host-scoped path onto a global one.
+    ///
+    /// Chained with `empty_fail_open_body_is_an_error_not_a_thin_ok` in
+    /// `cloak.rs`, which pins that the fail-open error actually carries this
+    /// wording: together they cover the whole path from sidecar to breaker.
+    #[test]
+    fn cloak_content_verdicts_are_not_tier_faults() {
+        assert!(is_cloak_content_verdict(&CrwError::RendererError(
+            "cloak: empty or unusably thin body (sidecar fail-open) (HTTP 200) for a.example"
+                .into()
+        )));
+        assert!(is_cloak_content_verdict(&CrwError::RendererError(
+            "cloak: still challenged (HTTP 403) for a.example".into()
+        )));
+        // A sidecar we could not reach at all IS a tier fault and must keep
+        // reaching the global window, or a dead sidecar is never concluded dead.
+        assert!(!is_cloak_content_verdict(&CrwError::RendererError(
+            "error sending request for url (http://cloak-sidecar:8000/)".into()
+        )));
+        assert!(!is_cloak_content_verdict(&CrwError::Timeout(40_000)));
+        // Not anchored loosely: a message that merely mentions cloak is not a
+        // verdict.
+        assert!(!is_cloak_content_verdict(&CrwError::RendererError(
+            "chrome failed while cloak: still challenged was logged".into()
+        )));
+    }
+
+    /// A tier that keeps returning THIN content must not be disabled for every
+    /// host, and this pins it at the call site rather than at the registry.
+    ///
+    /// The registry-level tests only prove `record_scoped_outcome` behaves; they
+    /// pass whether or not the ladder actually calls it. A mutation reverting the
+    /// serial thin arm to `record_outcome` left all 995 other tests green, which
+    /// is the gap this closes. A thin body is a verdict about the PAGE, so it
+    /// belongs to the host tier: the 1000-URL bench traced roughly 12% of
+    /// failures to false global trips from exactly this.
+    #[tokio::test]
+    async fn thin_content_does_not_open_the_global_tier() {
+        // Under MIN_RENDERED_TEXT_LEN (50), so every attempt classifies as thin
+        // rather than acceptable, and nothing here is a wall or a hard block.
+        let thin = "<html><body>tiny</body></html>";
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok(thin.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(thin.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome]);
+        r.breakers = Arc::new(BreakerRegistry::new(BreakerConfig {
+            base_cooldown: Duration::from_secs(300),
+            max_cooldown: Duration::from_secs(300),
+            ..BreakerConfig::default()
+        }));
+
+        for _ in 0..80 {
+            let _ = r
+                .fetch(
+                    "https://thin-host.example/page",
+                    &HashMap::new(),
+                    Some(true),
+                    None,
+                    None,
+                    tdl(),
+                )
+                .await;
+        }
+
+        assert_eq!(
+            r.breakers
+                .global_for(RendererKind::Lightpanda)
+                .snapshot()
+                .state,
+            "closed",
+            "a thin body is a judgement about the page, so it must not disable \
+             the tier for every other host"
+        );
+        assert_eq!(
+            r.breakers
+                .host_for("thin-host.example", RendererKind::Lightpanda)
+                .await
+                .snapshot()
+                .state,
+            "open",
+            "the host tier must still learn this host renders thin"
+        );
+    }
+
+    /// The other half of the origin carve-out, and the one a mutation test showed
+    /// nothing was guarding.
+    ///
+    /// `is_origin_fault_for_breaker` returns true for `CrwError::Timeout(_)`,
+    /// because it is shared with the error-attribution path where that arm is
+    /// correct. The breaker path must undo it with `&& !was_timeout`, or a hung
+    /// CDP pool, which times out on every host, would stop reaching the global
+    /// window and nothing would ever conclude the tier is sick. Dropping that
+    /// clause is a one-token mutation that left all 995 other tests green, which
+    /// is exactly why this test exists.
+    #[tokio::test]
+    async fn tier_timeouts_still_open_the_global_tier() {
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Timeout,
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Timeout,
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome]);
+        r.breakers = Arc::new(BreakerRegistry::new(BreakerConfig {
+            base_cooldown: Duration::from_secs(300),
+            max_cooldown: Duration::from_secs(300),
+            ..BreakerConfig::default()
+        }));
+
+        // Spread across distinct hosts, which is what a genuinely sick tier looks
+        // like and what a single dead origin does not.
+        for i in 0..80 {
+            let _ = r
+                .fetch(
+                    &format!("https://host{i}.example/page"),
+                    &HashMap::new(),
+                    Some(true),
+                    None,
+                    None,
+                    tdl(),
+                )
+                .await;
+        }
+
+        assert_eq!(
+            r.breakers
+                .global_for(RendererKind::Lightpanda)
+                .snapshot()
+                .state,
+            "open",
+            "a tier timing out on every host must still trip globally, or a hung \
+             pool is never caught"
+        );
+    }
+
+    /// A dead ORIGIN must not disable a renderer tier for every other host.
+    ///
+    /// The serial error arm used to write its outcome to the global window as
+    /// well as the host one, on the stated premise that "the renderer itself
+    /// errored (no response to inspect), which is a genuine tier signal". A dead
+    /// origin produces exactly that shape: six hours of production held 24
+    /// net::ERR_ABORTED, 10 PeerFailedVerification, 5 ERR_CERT_DATE_INVALID and
+    /// more, every one the target's fault and every one advancing the global
+    /// window. Two of the four observed global trips came from here.
+    ///
+    /// Eighty such failures across eighty DISTINCT hosts is far past
+    /// `min_calls: 50` at `failure_rate_threshold: 0.80`, so this test fails
+    /// against the old code and passes only once the outcome is host-scoped.
+    #[tokio::test]
+    async fn origin_navigation_failures_do_not_open_the_global_tier() {
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Err(
+                "Renderer error: Navigation failed: net::ERR_CONNECTION_REFUSED".into(),
+            ),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(rich_html("CHROME-OK")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome]);
+        // Long cooldown so a half-open transition cannot mask the verdict under
+        // parallel test load, matching the sibling breaker test above.
+        r.breakers = Arc::new(BreakerRegistry::new(BreakerConfig {
+            base_cooldown: Duration::from_secs(300),
+            max_cooldown: Duration::from_secs(300),
+            ..BreakerConfig::default()
+        }));
+
+        // One dead origin, hammered. 80 failures is past `min_calls: 50` at
+        // `failure_rate_threshold: 0.80`, so this is exactly the shape that used
+        // to take the tier out for everyone: in production one domain
+        // contributed 38 of the ~214 lightpanda outcomes that reached any window
+        // in six hours.
+        for _ in 0..80 {
+            let _ = r
+                .fetch(
+                    "https://dead-origin.example/page",
+                    &HashMap::new(),
+                    Some(true),
+                    None,
+                    None,
+                    tdl(),
+                )
+                .await;
+        }
+
+        assert_eq!(
+            r.breakers
+                .global_for(RendererKind::Lightpanda)
+                .snapshot()
+                .state,
+            "closed",
+            "one dead origin must not disable lightpanda for every other host"
+        );
+        assert_eq!(
+            r.breakers
+                .host_for("dead-origin.example", RendererKind::Lightpanda)
+                .await
+                .snapshot()
+                .state,
+            "open",
+            "the host tier must still learn that this origin is unreachable"
+        );
+    }
+
+    /// A skipped tier must report the budget the CALLER was given, never the
+    /// sub-minimum remainder that is left when the skip fires.
+    ///
+    /// Regression guard for the production bug this pairs with: `remaining` is by
+    /// definition below MIN_TIER_BUDGET on that branch and in production is ~0, so
+    /// it rendered as the literal `Timeout after 1ms` on requests that had been
+    /// granted 30s and had spent ~25s of it walking the ladder. The sibling test
+    /// above only asserts the Timeout *variant*, so without this the exact bug can
+    /// come back without failing anything.
+    #[tokio::test]
+    async fn budget_skip_reports_the_requested_budget_not_the_remainder() {
+        let slow_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let slow = Arc::new(SlowFailingFetcher {
+            name: "lightpanda",
+            burn: Duration::from_millis(1_200),
+            calls: slow_calls.clone(),
+        });
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let chrome = Arc::new(CountingFetcher {
+            name: "chrome",
+            calls: calls.clone(),
+        });
+        let r = make_renderer_with_mocks(vec![slow, chrome]);
+
+        let err = r
+            .fetch_with_js(
+                "https://example.com",
+                &HashMap::new(),
+                None,
+                None,
+                false,
+                crw_core::Deadline::from_request_ms(1_500),
+            )
+            .await
+            .expect_err("both tiers must fail");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "chrome must be skipped for lack of budget, or this test proves nothing"
+        );
+        match err {
+            CrwError::Timeout(ms) => assert_eq!(
+                ms, 1_500,
+                "a budget skip must report the requested budget (1500ms), not the \
+                 sub-minimum remainder; got {ms}ms"
+            ),
+            other => panic!("expected Timeout, got {other:?}"),
+        }
+    }
+
     /// An HTTP tier that cannot reach the origin at all, for the two attribution tests
     /// below.
     struct Unreachable;
@@ -4109,6 +5582,111 @@ mod tests {
             matches!(err, CrwError::TargetUnreachable(_)),
             "a dead origin that hangs the browser must surface as TargetUnreachable \
              (422, refunded), not Timeout (504, billed); got {err:?}"
+        );
+    }
+
+    /// An HTTP tier whose origin answered with a body that is not a web page.
+    struct BinaryBody;
+    #[async_trait::async_trait]
+    impl PageFetcher for BinaryBody {
+        async fn fetch(
+            &self,
+            _url: &str,
+            _h: &HashMap<String, String>,
+            _w: Option<u64>,
+            _d: crw_core::Deadline,
+        ) -> CrwResult<FetchResult> {
+            Err(CrwError::UnsupportedContentType(
+                "application/zip (1200 bytes): the body is binary".to_string(),
+            ))
+        }
+        fn name(&self) -> &str {
+            "http"
+        }
+        fn supports_js(&self) -> bool {
+            false
+        }
+        async fn is_available(&self) -> bool {
+            true
+        }
+    }
+
+    /// A body that is not a web page must NOT climb the ladder. No browser turns
+    /// a .docx into a page, so escalating one only spends a Chromium/Camoufox
+    /// session before failing anyway, and the ladder's generic "no usable
+    /// content" replaces the content type the caller needs to see.
+    ///
+    /// The call COUNT is the assertion that matters: the error variant alone
+    /// would survive deleting the guard, since the JS tier's own failure loses
+    /// to nothing here.
+    #[tokio::test]
+    async fn unsupported_content_type_does_not_climb_the_ladder_in_auto() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let js = Arc::new(CountingFetcher {
+            name: "chrome",
+            calls: calls.clone(),
+        });
+        let mut r = make_renderer_with_mocks(vec![js]);
+        r.http = Arc::new(BinaryBody);
+        r.render_js_default = None; // auto branch
+
+        let err = r
+            .fetch(
+                "https://example.com/spec.docx",
+                &HashMap::new(),
+                None, // render_js: auto
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .expect_err("a binary body has nothing to extract");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the JS renderer must never be invoked for a binary body"
+        );
+        assert!(
+            matches!(err, CrwError::UnsupportedContentType(_)),
+            "the content type must reach the caller, not the ladder's generic \
+             failure; got {err:?}"
+        );
+    }
+
+    /// Same rule on the forced-JS arm. `renderJs: true` (and every screenshot
+    /// request, which is routed down this arm) fetches over HTTP first for the
+    /// content-type check, so it hits the identical guard.
+    #[tokio::test]
+    async fn unsupported_content_type_does_not_climb_the_ladder_when_js_is_forced() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let js = Arc::new(CountingFetcher {
+            name: "chrome",
+            calls: calls.clone(),
+        });
+        let mut r = make_renderer_with_mocks(vec![js]);
+        r.http = Arc::new(BinaryBody);
+
+        let err = r
+            .fetch(
+                "https://example.com/spec.docx",
+                &HashMap::new(),
+                Some(true), // render_js: on
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .expect_err("a binary body has nothing to extract");
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "an explicit renderJs:true must not spend a browser on a binary body"
+        );
+        assert!(
+            matches!(err, CrwError::UnsupportedContentType(_)),
+            "got {err:?}"
         );
     }
 
@@ -4262,6 +5840,535 @@ mod tests {
             msg.contains("lightpanda") && msg.contains("chrome"),
             "expected error to name pinned + available: {msg}"
         );
+    }
+
+    // -- impersonated-http tier routing ----------------------------------
+
+    /// The Amazon interstitial fixture: HTTP 200, small body, the full IT
+    /// sentence. Anything serving this shape must escalate.
+    #[cfg(feature = "impersonated")]
+    fn amazon_interstitial_html() -> String {
+        "<html><body><p>Fai clic sul pulsante qui sotto per continuare a fare \
+         acquisti.</p></body></html>"
+            .to_string()
+    }
+
+    /// A recognizable SPA shell (no wall markers, `needs_js_rendering` true).
+    #[cfg(feature = "impersonated")]
+    fn spa_shell_html() -> String {
+        r#"<html><body><div id="root"></div><script src="/app.js"></script></body></html>"#
+            .to_string()
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_auto_wall_falls_through_impersonated_before_js() {
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::OkStatus(200, amazon_interstitial_html()),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::Ok(rich_html("IMP-")),
+        }) as Arc<dyn PageFetcher>;
+        // The ladder must never be consulted: a fetch here fails the test.
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Panic(
+                "the JS ladder must not run when the impersonated hop accepts",
+            ),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![chrome]);
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://www.amazon.it/dp/B0FHQGLXBP",
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rendered_with.as_deref(),
+            Some("impersonated-http"),
+            "the hop must win the wall shape"
+        );
+        assert!(result.html.contains("IMP-"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::Failover {
+                chain: vec![RendererKind::Http, RendererKind::ImpersonatedHttp],
+                reason: FailoverErrorKind::VendorBlock,
+            })
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_auto_clean_site_never_consults_impersonated() {
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Ok(rich_html("CLEAN-")),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::Panic("clean sites must stay on the plain HTTP tier"),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rendered_with.as_deref(), Some("http"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::AutoDefault {
+                chosen: RendererKind::Http
+            })
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_auto_impersonated_still_blocked_continues_to_ladder() {
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::OkStatus(200, amazon_interstitial_html()),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(200, amazon_interstitial_html()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(rich_html("CHROME-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![chrome]);
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://walled.example/product",
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rendered_with.as_deref(),
+            Some("chrome"),
+            "a hop that stays blocked must fall through to the ladder"
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_auto_spa_shell_skips_impersonated() {
+        // An SPA shell needs JS; impersonation cannot execute it, so the hop
+        // must not fire and the ladder serves directly.
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Ok(spa_shell_html()),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::Panic("the hop must not fire on SPA shapes"),
+        }) as Arc<dyn PageFetcher>;
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok(rich_html("LP-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp]);
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://spa.example/page",
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rendered_with.as_deref(), Some("lightpanda"));
+    }
+
+    /// A JS shell served BY THE HOP: the impersonated client cleared the TLS
+    /// gate and got the origin's real server HTML, but that HTML is a
+    /// client-rendered shell. It carries well over `MIN_RENDERED_TEXT_LEN`
+    /// characters of nav/banner text, so the bare `acceptable` gate would take
+    /// it and end the chain. The ladder must still run.
+    #[cfg(feature = "impersonated")]
+    fn hydrated_shell_html() -> String {
+        format!(
+            r#"<html><body><nav>{}</nav><div id="root"></div><script src="/app.js"></script></body></html>"#,
+            "Home Shop Account Cart Help Sign in Cookies "
+        )
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_auto_impersonated_js_shell_continues_to_ladder() {
+        // The hop clears the wall but comes back with a client-rendered shell.
+        // Accepting it would bill a shell as a success and skip the browser
+        // that renders the actual page, which is the recall regression the
+        // hop's accept gate exists to prevent.
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::OkStatus(200, amazon_interstitial_html()),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(200, hydrated_shell_html()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(rich_html("CHROME-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![chrome]);
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://shop.example.it/p/123",
+                &HashMap::new(),
+                None,
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            result.rendered_with.as_deref(),
+            Some("chrome"),
+            "a hop body the ladder would escalate must not end the chain"
+        );
+        assert!(result.html.contains("CHROME-"));
+    }
+
+    /// The pin has no ladder to fall through to, so it must return ordinary
+    /// non-wall shapes as results. A thin body is not a wall: it gets an
+    /// actionable hint, exactly as a hard browser pin's thin render does.
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_thin_body_warns_instead_of_erroring() {
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(
+                200,
+                "<html><body><p>Short.</p></body></html>".to_string(),
+            ),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://example.com/tiny",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await
+            .expect("a thin but unwalled body must come back as a result");
+        assert_eq!(result.rendered_with.as_deref(), Some("impersonated-http"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::UserPinned {
+                renderer: RendererKind::ImpersonatedHttp
+            })
+        );
+        assert!(
+            result
+                .warnings
+                .iter()
+                .any(|w| w.contains("little or no content")),
+            "a thin pinned result must carry the hint, got {:?}",
+            result.warnings
+        );
+    }
+
+    /// A PDF reaches the pin arm with an EMPTY `html` (the bytes live in
+    /// `raw_bytes`), which every body-shaped detector reads as a structural
+    /// failure. It is not a wall, and the pin must hand it back so the
+    /// downstream PDF parser sees it.
+    #[cfg(feature = "impersonated")]
+    #[test]
+    fn impersonated_pdf_result_is_not_a_wall() {
+        let r = make_renderer_with_mocks(Vec::new());
+        let mut res = fr(200, "");
+        res.content_type = Some("application/pdf".to_string());
+        res.raw_bytes = Some(b"%PDF-1.4".to_vec());
+        res.rendered_with = Some("pdf".to_string());
+        assert!(
+            !r.impersonation_blocked(&res),
+            "a PDF must not be reported as an anti-bot wall"
+        );
+        // The auto-chain hop is stricter on purpose: an empty body is not
+        // content, so the ladder still gets its turn.
+        assert!(!r.impersonation_accepted(&res));
+    }
+
+    /// A 404 is a real answer from the origin, not an anti-bot block. Pinning
+    /// the tier on a crawl must not turn every dead link into a fabricated
+    /// wall verdict.
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_404_is_not_a_wall() {
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(404, rich_html("GONE-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://example.com/missing",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await
+            .expect("a 404 body must come back as a result, not a wall error");
+        assert_eq!(result.status_code, 404);
+        assert_eq!(result.rendered_with.as_deref(), Some("impersonated-http"));
+    }
+
+    /// A 403 IS a wall, and the hard-pin contract says failures surface.
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_hard_block_status_errors() {
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(403, rich_html("DENIED-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.impersonated = Some(impersonated);
+
+        let res = r
+            .fetch(
+                "https://walled.example/denied",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await;
+        assert!(
+            res.is_err(),
+            "a pinned 403 must surface as an error, got {res:?}"
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_uses_tier() {
+        // The pin runs BEFORE any plain HTTP fetch (no forced renderJs, no
+        // HTTP prefetch), so the http mock panicking proves the ordering.
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Panic("an impersonated pin must not fetch plain HTTP first"),
+        }) as Arc<dyn PageFetcher>;
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::Ok(rich_html("PIN-")),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.http = http;
+        r.impersonated = Some(impersonated);
+
+        let result = r
+            .fetch(
+                "https://www.amazon.it/dp/B0FHQGLXBP",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(result.rendered_with.as_deref(), Some("impersonated-http"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::UserPinned {
+                renderer: RendererKind::ImpersonatedHttp
+            })
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_without_tier_errors() {
+        // Tier disabled (config kill switch leaves the field None): the pin is
+        // a hard contract, so it errors instead of silently falling back.
+        let http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Panic("a missing impersonated tier must error, not fetch HTTP"),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.http = http;
+        r.impersonated = None;
+
+        let res = r
+            .fetch(
+                "https://www.amazon.it/dp/B0FHQGLXBP",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await;
+        assert!(res.is_err(), "expected an error, got {res:?}");
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn pinned_impersonated_with_bad_request_proxy_fails_closed() {
+        // REQUEST_PROXY is honored via `ImpersonatedFetcher::with_proxy`, which
+        // is fail-closed: a malformed proxy URL must surface as an error, never
+        // as a silent direct egress (real-IP leak) from the pinned tier.
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::Panic("a set proxy must route the pin, never the shared tier"),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.impersonated = Some(impersonated);
+        // A syntactically valid but unreachable proxy (loopback port 1):
+        // the pin must error on the dead proxy rather than fall back to a
+        // direct egress. The malformed-URL case is covered by the module's
+        // `client_build_is_fail_closed_with_bad_proxy` unit test.
+        let entry = Arc::new(crw_core::ProxyEntry::parse("http://127.0.0.1:1").unwrap());
+        let res = REQUEST_PROXY
+            .scope(Some(entry), async {
+                r.fetch(
+                    "https://example.com",
+                    &HashMap::new(),
+                    None,
+                    None,
+                    Some("impersonated-http"),
+                    tdl(),
+                )
+                .await
+            })
+            .await;
+        assert!(
+            res.is_err(),
+            "a pinned impersonated request with a dead proxy must error, got {res:?}"
+        );
+    }
+
+    #[cfg(feature = "impersonated")]
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_wall_shaped_result_errors() {
+        // The pin runs the accept gate: a wall-shaped result surfaces as an
+        // error, never as a billed userPinned success.
+        let impersonated = Arc::new(MockFetcher {
+            name: "impersonated-http",
+            behavior: MockBehavior::OkStatus(200, amazon_interstitial_html()),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(Vec::new());
+        r.impersonated = Some(impersonated);
+
+        let res = r
+            .fetch(
+                "https://walled.example/product",
+                &HashMap::new(),
+                None,
+                None,
+                Some("impersonated-http"),
+                tdl(),
+            )
+            .await;
+        match res {
+            Err(e) => {
+                let msg = e.to_string();
+                assert!(
+                    msg.contains("anti-bot block"),
+                    "expected the wall verdict in the error, got: {msg}"
+                );
+            }
+            Ok(r) => panic!(
+                "a wall-shaped pinned result must error, got Ok {:?}",
+                r.rendered_with
+            ),
+        }
+    }
+
+    #[tokio::test]
+    async fn fetch_pinned_impersonated_http_without_feature_errors() {
+        // A pin naming a tier the instance cannot construct must error, never
+        // silently fall back. Runs in both builds; with the feature on, the
+        // tier is explicitly disabled to reach the same absent-tier state.
+        #[cfg(feature = "impersonated")]
+        {
+            let mut r = make_renderer_with_mocks(Vec::new());
+            r.impersonated = None;
+            let res = r
+                .fetch(
+                    "https://example.com",
+                    &HashMap::new(),
+                    None,
+                    None,
+                    Some("impersonated-http"),
+                    tdl(),
+                )
+                .await;
+            assert!(res.is_err());
+            return;
+        }
+        #[cfg(not(feature = "impersonated"))]
+        {
+            let r = make_renderer_with_mocks(Vec::new());
+            let res = r
+                .fetch(
+                    "https://example.com",
+                    &HashMap::new(),
+                    None,
+                    None,
+                    Some("impersonated-http"),
+                    tdl(),
+                )
+                .await;
+            match res {
+                Err(e) => assert!(
+                    e.to_string().contains("impersonated"),
+                    "expected the missing-tier error, got: {e}"
+                ),
+                Ok(r) => panic!("lean build must not serve an impersonated pin: {r:?}"),
+            }
+        }
     }
 
     #[tokio::test]
@@ -4739,6 +6846,131 @@ mod tests {
                 chosen: RendererKind::Chrome
             })
         ));
+    }
+
+    /// The ladder correctly refuses a wall, and then the HTTP-shell fallback
+    /// hands the same wall back anyway. Prod log, 2026-09-03: "JS escalation
+    /// failed for soft-block status; surfacing HTTP shell with warning: ...
+    /// blocked by an anti-bot wall that none of the 3 renderer tier(s)
+    /// attempted could clear". The ladder's verdict has to survive that
+    /// substitution, or rejecting the wall upstream buys nothing.
+    #[tokio::test]
+    async fn http_shell_fallback_does_not_resurrect_a_wall() {
+        let wall = "<html><body><h1>Security Check</h1>\
+                    <p>Checking your browser before accessing the site</p></body></html>";
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok(wall.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp]);
+        r.http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Ok(wall.to_string()),
+        });
+
+        let out = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                None,
+                tdl(),
+            )
+            .await;
+        assert!(
+            out.is_err(),
+            "the wall must not come back through the HTTP shell: {:?}",
+            out.ok().map(|r| (r.rendered_with, r.html.len()))
+        );
+    }
+
+    /// Prod shipped an anti-bot interstitial to a paying customer as
+    /// `success: true` with `creditCost: 1`, because the ladder tail returned
+    /// the best thin result without re-reading the verdict every tier had
+    /// already reached. Live case: https://www.prlib.ru/en/history/619410 on
+    /// 2026-09-03, "Security Check / Checking your browser", 95 chars.
+    #[tokio::test]
+    async fn wall_the_whole_ladder_failed_to_clear_is_not_a_success() {
+        let wall = "<html><body><h1>Security Check</h1>\
+                    <p>Checking your browser before accessing the site</p></body></html>";
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok(wall.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(wall.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome]);
+        // The HTTP tier cannot reach the origin, so the JS ladder actually runs
+        // — the real shape of the prod case, where HTTP escalated and every JS
+        // tier then hit the same wall.
+        r.http = Arc::new(Unreachable);
+
+        let out = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                None,
+                tdl(),
+            )
+            .await;
+
+        match out {
+            Err(CrwError::HttpError(msg)) => {
+                assert!(
+                    msg.contains("anti-bot wall"),
+                    "expected the wall to be named, got: {msg}"
+                );
+            }
+            Ok(r) => panic!(
+                "a wall no tier could clear must not ship as a success: rendered_with={:?} html={:?}",
+                r.rendered_with, r.html
+            ),
+            Err(e) => panic!("expected HttpError naming the wall, got {e:?}"),
+        }
+    }
+
+    /// The other half of the same gate: a page that is merely thin, with no
+    /// wall phrasing, must still ship. Returning the best available body is the
+    /// point of the ladder tail and the recall invariant rests on it.
+    #[tokio::test]
+    async fn thin_but_real_page_still_ships_from_the_ladder_tail() {
+        let thin = "<html><body><h1>Notice</h1><p>Short but genuine page.</p></body></html>";
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::Ok(thin.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(thin.to_string()),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome]);
+        // The forced-JS arm fetches HTTP first for the content-type check, so
+        // the real fetcher would answer before the ladder ever runs.
+        r.http = Arc::new(MockFetcher {
+            name: "http",
+            behavior: MockBehavior::Ok(thin.to_string()),
+        });
+
+        let out = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                None,
+                tdl(),
+            )
+            .await;
+        assert!(
+            out.is_ok(),
+            "a thin but wall-free body must still be returned, got {:?}",
+            out.err()
+        );
     }
 
     #[tokio::test]
@@ -5868,6 +8100,1915 @@ mod tests {
             res.rendered_with.as_deref(),
             Some("chrome"),
             "the CF-challenge thin ladder result must ship unchanged (byte-identical to today)"
+        );
+    }
+
+    // ---- cloak_after_egress: the challenge the residential arm uncovers ----
+
+    /// Builds the shape no existing helper could: a real chrome_proxy auto-egress
+    /// arm AND a cloak arm on one renderer. Every suppression test in this file
+    /// builds one or the other, which is exactly why none of them could catch a
+    /// regression on this path.
+    #[cfg(feature = "cloak")]
+    fn renderer_with_egress_and_cloak(
+        proxy_body: String,
+        cloak: Arc<dyn PageFetcher>,
+    ) -> FallbackRenderer {
+        renderer_with_egress_and_cloak_ladder(network_security_block_html(), proxy_body, cloak)
+    }
+
+    /// Same, with the ladder's body chosen by the test: the live-capture test
+    /// needs the ladder to return the real Cloudflare 1020 block page.
+    #[cfg(feature = "cloak")]
+    fn renderer_with_egress_and_cloak_ladder(
+        ladder_body: String,
+        proxy_body: String,
+        cloak: Arc<dyn PageFetcher>,
+    ) -> FallbackRenderer {
+        renderer_with_egress_and_cloak_ladder_status(200, ladder_body, proxy_body, cloak)
+    }
+
+    /// And with the ladder's HTTP status chosen too: the live 1020 page is
+    /// served as a 403, and `saw_hard_block` reads the status.
+    #[cfg(feature = "cloak")]
+    fn renderer_with_egress_and_cloak_ladder_status(
+        ladder_status: u16,
+        ladder_body: String,
+        proxy_body: String,
+        cloak: Arc<dyn PageFetcher>,
+    ) -> FallbackRenderer {
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::OkStatus(ladder_status, ladder_body.clone()),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::OkStatus(ladder_status, ladder_body),
+        }) as Arc<dyn PageFetcher>;
+        let chrome_proxy = Arc::new(MockFetcher {
+            name: "chrome_proxy",
+            behavior: MockBehavior::Ok(proxy_body),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = make_renderer_with_mocks(vec![lp, chrome, chrome_proxy]);
+        r.auto_egress_escalation = true;
+        r.cloak_arm = Some(cloak);
+        // After the arm has run, the shared deadline can never clear the 24s
+        // floor, so the entry gate rests entirely on this flag. Without it the
+        // test would pass for the wrong reason on a fast machine.
+        r.cloak_recover_on_cf = true;
+        r
+    }
+
+    /// The customer-reported shape: the ladder sees a WAF BLOCK (not a
+    /// challenge), the residential arm clears the WAF and uncovers the managed
+    /// challenge, and cloak now gets its turn and solves it.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_fires_on_a_challenge_the_egress_arm_uncovered() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloak = Arc::new(CountingBodyFetcher {
+            name: "cloak",
+            calls: calls.clone(),
+            html: solved_html(),
+            fail: false,
+        }) as Arc<dyn PageFetcher>;
+        let mut r = renderer_with_egress_and_cloak(cf_challenge_html(), cloak);
+        r.cloak_after_egress = true;
+
+        let res = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                crw_core::Deadline::from_request_ms(6_000),
+            )
+            .await
+            .unwrap();
+
+        assert!(
+            res.html.contains("SOLVED"),
+            "the uncovered challenge must reach the cloak arm, got: {}",
+            res.html
+        );
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "one page must still buy exactly one cloak permit"
+        );
+    }
+
+    /// The wrong-tier guard. A residential body that is a NON-CF wall (DataDome,
+    /// PerimeterX, a plain bot wall) must NOT buy a cold interactive Turnstile
+    /// solve. This is the test that fails if the verdict is ever read off
+    /// `!r_ok` instead of the hoisted CF predicate.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_stays_out_when_the_egress_arm_hit_a_non_cf_wall() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloak = Arc::new(CountingBodyFetcher {
+            name: "cloak",
+            calls: calls.clone(),
+            html: solved_html(),
+            fail: false,
+        }) as Arc<dyn PageFetcher>;
+        let mut r = renderer_with_egress_and_cloak(network_security_block_html(), cloak);
+        r.cloak_after_egress = true;
+
+        let _ = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                crw_core::Deadline::from_request_ms(6_000),
+            )
+            .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "a non-CF wall must never buy a cold Turnstile solve"
+        );
+    }
+
+    /// Default off: with the flag clear the path is byte-identical to today, so
+    /// the arm cannot start costing anyone a solve until an operator opts in.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_after_egress_is_off_by_default() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloak = Arc::new(CountingBodyFetcher {
+            name: "cloak",
+            calls: calls.clone(),
+            html: solved_html(),
+            fail: false,
+        }) as Arc<dyn PageFetcher>;
+        // renderer_with_egress_and_cloak leaves cloak_after_egress at its default.
+        let r = renderer_with_egress_and_cloak(cf_challenge_html(), cloak);
+        assert!(!r.cloak_after_egress, "the flag must default to off");
+
+        let _ = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                crw_core::Deadline::from_request_ms(6_000),
+            )
+            .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "with the flag off nothing about this path may change"
+        );
+    }
+
+    /// One page, one cloak permit, across the NEW route too. A cloak-first
+    /// attempt that already ran must not be followed by a second solve just
+    /// because the residential arm later uncovered a challenge.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_first_still_suppresses_the_after_egress_route() {
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let cloak = Arc::new(CountingBodyFetcher {
+            name: "cloak",
+            calls: calls.clone(),
+            html: "<html><body>thin</body></html>".to_string(),
+            fail: false,
+        }) as Arc<dyn PageFetcher>;
+        let mut r = renderer_with_egress_and_cloak(cf_challenge_html(), cloak);
+        r.cloak_after_egress = true;
+
+        let _ = r
+            .fetch_hinted(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                true, // force_cloak: the pre-ladder attempt runs and sets cloak_attempted
+                crw_core::Deadline::from_request_ms(6_000),
+            )
+            .await;
+
+        assert_eq!(
+            calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "cloak_attempted must still cap the page at one solve"
+        );
+    }
+
+    /// The live Cloudflare 1020 block page (scrubbed capture) as the ladder's
+    /// body: it carries no strong challenge marker and only one weak one, so
+    /// `looks_like_cloudflare_challenge` is false, `antibot::classify` says
+    /// GenericBlock (not a fingerprint-vendor wall), the chrome_proxy arm MUST
+    /// still fire, and the challenge it uncovers MUST reach cloak. This is the
+    /// test that would fail if the vendor stamp ever moved into `antibot.rs`.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_fires_after_egress_on_the_live_cf_block_page() {
+        let page = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../crw-crawl/tests/fixtures/cloudflare_1020_block.html"
+        ))
+        .to_string();
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        // Out-sizes the 4.5KB block page on purpose: the arm's best-result-wins
+        // compares RAW HTML length, and a genuinely solved person page is
+        // ~190KB against the block page's ~4.5KB. A 540-byte `solved_html()`
+        // would lose that race and the block page would ship, which says
+        // nothing about routing.
+        let solved = format!(
+            "<html><body><article>SOLVED{}</article></body></html>",
+            "x".repeat(page.len() + 1_000)
+        );
+        let cloak = Arc::new(CountingBodyFetcher {
+            name: "cloak",
+            calls: calls.clone(),
+            html: solved,
+            fail: false,
+        }) as Arc<dyn PageFetcher>;
+        let mut r =
+            renderer_with_egress_and_cloak_ladder_status(403, page, cf_challenge_html(), cloak);
+        r.cloak_after_egress = true;
+        let res = r
+            .fetch(
+                "https://example.com/find/person/x",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                crw_core::Deadline::from_request_ms(6_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.html.contains("SOLVED"),
+            "the real 1020 page must not suppress the residential arm; got: {}",
+            &res.html[..res.html.len().min(200)]
+        );
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// Dead band, after-egress route: a shared remainder that clears the 24s
+    /// floor but cannot fit a whole mint used to be handed to the sidecar as
+    /// is (~30s), which its guard refuses. The arm must take the fresh budget.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_after_egress_takes_a_fresh_budget_inside_the_dead_band() {
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let cloak = Arc::new(DeadlineRecordingFetcher {
+            recorded_remaining: recorded.clone(),
+            html: solved_html(),
+        }) as Arc<dyn PageFetcher>;
+        let mut r = renderer_with_egress_and_cloak(cf_challenge_html(), cloak);
+        r.cloak_after_egress = true;
+        let _ = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                crw_core::Deadline::from_request_ms(30_000), // above the 24s floor
+            )
+            .await;
+        let remaining = recorded.lock().unwrap().expect("cloak arm must fire");
+        assert!(
+            remaining > Duration::from_secs(35),
+            "inside the band the arm must run on the fresh budget, not the ~30s \
+             shared remainder (recorded {remaining:?})"
+        );
+    }
+
+    /// Same rule on the ladder route, and `CLOAK_TIMEOUT_MS` is the knob: with
+    /// the cloak tier timeout at 45s, a 40s shared remainder is below a whole
+    /// mint and the arm must run on a fresh 45s budget.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn cloak_ladder_route_fresh_budget_follows_the_configured_timeout() {
+        let recorded = Arc::new(std::sync::Mutex::new(None));
+        let cloak = Arc::new(DeadlineRecordingFetcher {
+            recorded_remaining: recorded.clone(),
+            html: solved_html(),
+        });
+        let ladder = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(cf_challenge_html()),
+        });
+        let mut r = renderer_with_cloak(cloak, vec![ladder]);
+        r.cloak_recover_on_cf = true;
+        r.tier_timeouts
+            .insert(RendererKind::Cloak, Duration::from_secs(45));
+        let _ = r
+            .fetch_hinted(
+                "https://glassdoor.com/x",
+                &HashMap::new(),
+                Some(true),
+                None,
+                None,
+                false,
+                crw_core::Deadline::from_request_ms(40_000),
+            )
+            .await;
+        let remaining = recorded.lock().unwrap().expect("cloak arm must fire");
+        assert!(
+            remaining > Duration::from_secs(43),
+            "a 40s remainder cannot fit a 45s mint: fresh budget expected \
+             (recorded {remaining:?})"
+        );
+    }
+
+    /// The breaker verdict is gated on the flag: with it OFF a residential body
+    /// that is a CF challenge is still a RenderError and opens the ChromeProxy
+    /// host breaker exactly as before (main's behaviour); with it ON the same
+    /// body is SiteBlocked and the breaker stays closed, so the arm keeps
+    /// uncovering the challenge for cloak. Low `min_calls` so a handful of
+    /// fetches decides it.
+    #[cfg(feature = "cloak")]
+    #[tokio::test]
+    async fn breaker_verdict_on_an_uncovered_challenge_follows_the_flag() {
+        use crate::breaker::{BreakerConfig, BreakerRegistry};
+        async fn run(flag: bool) -> bool {
+            let cloak = Arc::new(MockFetcher {
+                name: "cloak",
+                behavior: MockBehavior::Ok(solved_html()),
+            }) as Arc<dyn PageFetcher>;
+            let mut r = renderer_with_egress_and_cloak(cf_challenge_html(), cloak);
+            r.cloak_after_egress = flag;
+            r.breakers = Arc::new(BreakerRegistry::new(BreakerConfig {
+                window_size: 10,
+                min_calls: 4,
+                failure_rate_threshold: 0.5,
+                base_cooldown: Duration::from_secs(60),
+                max_cooldown: Duration::from_secs(60),
+                max_probes: 1,
+                half_open_success_rate: 1.0,
+                eval_timeout: Duration::from_secs(1),
+                ejection_reset_after_closed: Duration::from_secs(60),
+                count_truncated_as_failure: false,
+            }));
+            for _ in 0..6 {
+                let _ = r
+                    .fetch(
+                        "https://example.com/p",
+                        &HashMap::new(),
+                        Some(true),
+                        None,
+                        Some("auto"),
+                        crw_core::Deadline::from_request_ms(6_000),
+                    )
+                    .await;
+            }
+            r.breakers
+                .host_for("example.com", RendererKind::ChromeProxy)
+                .await
+                .is_open()
+        }
+        assert!(
+            run(false).await,
+            "flag off: an uncovered challenge is a RenderError and must open the \
+             ChromeProxy host breaker (main's behaviour)"
+        );
+        assert!(
+            !run(true).await,
+            "flag on: the same body is SiteBlocked and must leave the breaker closed"
+        );
+    }
+
+    // =====================================================================
+    // Pure-function coverage: host_of, pick_ua, renderer_kind_for,
+    // classify_renderer_error, tier_timeouts_from, credit_for,
+    // stamp_http_decision, has_recovery_tier, is_fingerprint_vendor_wall,
+    // is_origin_navigation_failure, is_soft_block_status,
+    // renderer_can_screenshot, screenshot task-locals, is_html_like_content_type.
+    // None of these need a browser, network, or sleep — every case below is
+    // deterministic given the source they exercise.
+    // =====================================================================
+
+    use crw_extract::antibot::AntibotSignal;
+
+    // -- host_of --------------------------------------------------------
+
+    #[test]
+    fn host_of_plain_https() {
+        assert_eq!(host_of("https://example.com/path"), "example.com");
+    }
+
+    #[test]
+    fn host_of_ignores_port() {
+        assert_eq!(host_of("http://example.com:8080/x"), "example.com");
+    }
+
+    #[test]
+    fn host_of_ignores_query_and_fragment() {
+        assert_eq!(
+            host_of("https://example.com/path?q=1&x=2#frag"),
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn host_of_lowercases_the_host() {
+        // WHATWG URL parsing lowercases the host; this matters because host
+        // preferences / breakers key on this string and must not fork state
+        // for "Example.com" vs "example.com".
+        assert_eq!(host_of("https://Example.COM/x"), "example.com");
+    }
+
+    #[test]
+    fn host_of_strips_userinfo() {
+        assert_eq!(host_of("https://user:pass@example.com/x"), "example.com");
+    }
+
+    #[test]
+    fn host_of_works_for_non_http_schemes() {
+        assert_eq!(host_of("ftp://example.com/x"), "example.com");
+    }
+
+    #[test]
+    fn host_of_ipv4_literal() {
+        assert_eq!(host_of("https://192.168.1.1:3000/"), "192.168.1.1");
+    }
+
+    #[test]
+    fn host_of_ipv6_literal() {
+        assert_eq!(host_of("https://[::1]:9222/"), "[::1]");
+    }
+
+    #[test]
+    fn host_of_punycode_idn_host() {
+        // A non-ASCII host is normalized to its punycode (xn--) form by the
+        // URL parser; host_of must not panic or return the raw unicode.
+        let host = host_of("https://xn--nxasmq6b.example/");
+        assert_eq!(host, "xn--nxasmq6b.example");
+    }
+
+    #[test]
+    fn host_of_unicode_host_gets_punycode_encoded() {
+        let host = host_of("https://\u{4f8b}\u{3048}.test/");
+        assert!(
+            host.starts_with("xn--"),
+            "unicode host must come back punycode-encoded, got {host:?}"
+        );
+    }
+
+    #[test]
+    fn host_of_malformed_url_returns_empty_string() {
+        assert_eq!(host_of("not a url at all"), "");
+    }
+
+    #[test]
+    fn host_of_empty_string_returns_empty_string() {
+        assert_eq!(host_of(""), "");
+    }
+
+    #[test]
+    fn host_of_scheme_relative_string_returns_empty_string() {
+        // No scheme at all — `Url::parse` requires an absolute URL.
+        assert_eq!(host_of("example.com/path"), "");
+    }
+
+    // -- pick_ua ----------------------------------------------------------
+
+    #[test]
+    fn pick_ua_disabled_stealth_always_returns_default() {
+        let stealth = StealthConfig {
+            enabled: false,
+            ..StealthConfig::default()
+        };
+        for _ in 0..10 {
+            assert_eq!(pick_ua("my-default-ua/1.0", &stealth), "my-default-ua/1.0");
+        }
+    }
+
+    #[test]
+    fn pick_ua_enabled_with_custom_pool_stays_within_pool() {
+        let pool = vec!["ua-a".to_string(), "ua-b".to_string(), "ua-c".to_string()];
+        let stealth = StealthConfig {
+            enabled: true,
+            user_agents: pool.clone(),
+            ..StealthConfig::default()
+        };
+        for _ in 0..30 {
+            let picked = pick_ua("default", &stealth);
+            assert!(pool.contains(&picked), "{picked} not in configured pool");
+        }
+    }
+
+    #[test]
+    fn pick_ua_enabled_with_single_item_pool_is_deterministic() {
+        let stealth = StealthConfig {
+            enabled: true,
+            user_agents: vec!["only-one".to_string()],
+            ..StealthConfig::default()
+        };
+        assert_eq!(pick_ua("default", &stealth), "only-one");
+    }
+
+    #[test]
+    fn pick_ua_enabled_with_empty_pool_falls_back_to_builtin() {
+        let stealth = StealthConfig {
+            enabled: true,
+            user_agents: Vec::new(),
+            ..StealthConfig::default()
+        };
+        for _ in 0..30 {
+            let picked = pick_ua("default", &stealth);
+            assert!(
+                BUILTIN_UA_POOL.contains(&picked.as_str()),
+                "{picked} not in BUILTIN_UA_POOL"
+            );
+        }
+    }
+
+    // -- renderer_kind_for --------------------------------------------------
+
+    #[test]
+    fn renderer_kind_for_http() {
+        assert_eq!(renderer_kind_for("http"), Some(RendererKind::Http));
+    }
+
+    #[test]
+    fn renderer_kind_for_http_only_fallback_maps_to_http() {
+        assert_eq!(
+            renderer_kind_for("http_only_fallback"),
+            Some(RendererKind::Http)
+        );
+    }
+
+    #[test]
+    fn renderer_kind_for_lightpanda() {
+        assert_eq!(
+            renderer_kind_for("lightpanda"),
+            Some(RendererKind::Lightpanda)
+        );
+    }
+
+    #[test]
+    fn renderer_kind_for_chrome() {
+        assert_eq!(renderer_kind_for("chrome"), Some(RendererKind::Chrome));
+    }
+
+    #[test]
+    fn renderer_kind_for_chrome_proxy() {
+        assert_eq!(
+            renderer_kind_for("chrome_proxy"),
+            Some(RendererKind::ChromeProxy)
+        );
+    }
+
+    #[test]
+    fn renderer_kind_for_camoufox() {
+        assert_eq!(renderer_kind_for("camoufox"), Some(RendererKind::Camoufox));
+    }
+
+    #[test]
+    fn renderer_kind_for_cloak() {
+        assert_eq!(renderer_kind_for("cloak"), Some(RendererKind::Cloak));
+    }
+
+    #[test]
+    fn renderer_kind_for_playwright_is_untracked() {
+        // Doc comment: playwright is treated as a JS renderer but is not
+        // tracked in metrics/preferences.
+        assert_eq!(renderer_kind_for("playwright"), None);
+    }
+
+    #[test]
+    fn renderer_kind_for_unknown_name_is_none() {
+        assert_eq!(renderer_kind_for("some_future_renderer"), None);
+    }
+
+    #[test]
+    fn renderer_kind_for_empty_string_is_none() {
+        assert_eq!(renderer_kind_for(""), None);
+    }
+
+    #[test]
+    fn renderer_kind_for_is_case_sensitive() {
+        assert_eq!(renderer_kind_for("Chrome"), None);
+        assert_eq!(renderer_kind_for("CHROME"), None);
+    }
+
+    // -- classify_renderer_error --------------------------------------------
+
+    #[test]
+    fn classify_renderer_error_timeout() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::Timeout(1000)),
+            FailoverErrorKind::LightpandaTimeout
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_target_unreachable() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::TargetUnreachable("dead".into())),
+            FailoverErrorKind::NetworkError
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_http_error() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::HttpError("connection reset".into())),
+            FailoverErrorKind::NetworkError
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_renderer_error_is_lightpanda_crash() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::RendererError("ws disconnected".into())),
+            FailoverErrorKind::LightpandaCrash
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_invalid_request_is_other() {
+        // `Other` does NOT count for promotion — an invalid request is our
+        // caller's mistake, not a LightPanda-attributable failure.
+        assert_eq!(
+            classify_renderer_error(&CrwError::InvalidRequest("bad url".into())),
+            FailoverErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_rate_limited_is_other() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::RateLimited),
+            FailoverErrorKind::Other
+        );
+    }
+
+    #[test]
+    fn classify_renderer_error_not_found_is_other() {
+        assert_eq!(
+            classify_renderer_error(&CrwError::NotFound("x".into())),
+            FailoverErrorKind::Other
+        );
+    }
+
+    // -- tier_timeouts_from ---------------------------------------------
+
+    #[test]
+    fn tier_timeouts_from_reflects_explicit_overrides() {
+        let cfg = RendererConfig {
+            http_timeout_ms: Some(1_111),
+            lightpanda_timeout_ms: Some(2_222),
+            chrome_timeout_ms: Some(3_333),
+            chrome_proxy_timeout_ms: Some(4_444),
+            camoufox_timeout_ms: Some(5_555),
+            cloak_timeout_ms: Some(6_666),
+            ..Default::default()
+        };
+        let m = tier_timeouts_from(&cfg);
+        assert_eq!(m.len(), 6, "one entry per JS-ladder renderer tier");
+        assert_eq!(m[&RendererKind::Http], Duration::from_millis(1_111));
+        assert_eq!(m[&RendererKind::Lightpanda], Duration::from_millis(2_222));
+        assert_eq!(m[&RendererKind::Chrome], Duration::from_millis(3_333));
+        assert_eq!(m[&RendererKind::ChromeProxy], Duration::from_millis(4_444));
+        assert_eq!(m[&RendererKind::Camoufox], Duration::from_millis(5_555));
+        assert_eq!(m[&RendererKind::Cloak], Duration::from_millis(6_666));
+    }
+
+    #[test]
+    fn tier_timeouts_from_default_config_matches_getters() {
+        // Self-consistency check that doesn't hardcode the actual default
+        // millisecond values (which live in crw-core and can change).
+        let cfg = RendererConfig::default();
+        let m = tier_timeouts_from(&cfg);
+        assert_eq!(
+            m[&RendererKind::Http],
+            Duration::from_millis(cfg.http_timeout())
+        );
+        assert_eq!(
+            m[&RendererKind::Lightpanda],
+            Duration::from_millis(cfg.lightpanda_timeout())
+        );
+        assert_eq!(
+            m[&RendererKind::Chrome],
+            Duration::from_millis(cfg.chrome_timeout())
+        );
+        assert_eq!(
+            m[&RendererKind::ChromeProxy],
+            Duration::from_millis(cfg.chrome_proxy_timeout())
+        );
+        assert_eq!(
+            m[&RendererKind::Camoufox],
+            Duration::from_millis(cfg.camoufox_timeout())
+        );
+        assert_eq!(
+            m[&RendererKind::Cloak],
+            Duration::from_millis(cfg.cloak_timeout())
+        );
+    }
+
+    #[test]
+    fn tier_timeouts_from_contains_every_kind_exactly_once() {
+        let cfg = RendererConfig::default();
+        let m = tier_timeouts_from(&cfg);
+        for kind in [
+            RendererKind::Http,
+            RendererKind::Lightpanda,
+            RendererKind::Chrome,
+            RendererKind::ChromeProxy,
+            RendererKind::Camoufox,
+            RendererKind::Cloak,
+        ] {
+            assert!(m.contains_key(&kind), "missing entry for {kind:?}");
+        }
+    }
+
+    // -- credit_for -----------------------------------------------------
+
+    #[test]
+    fn credit_for_is_flat_one_for_every_kind() {
+        // Flat 1-credit-per-page invariant: the SaaS bills exactly 1 credit
+        // per scrape regardless of which tier served it.
+        for kind in [
+            RendererKind::Http,
+            RendererKind::Lightpanda,
+            RendererKind::Chrome,
+            RendererKind::ChromeProxy,
+            RendererKind::Camoufox,
+            RendererKind::Cloak,
+            RendererKind::ImpersonatedHttp,
+        ] {
+            assert_eq!(credit_for(kind), 1, "{kind:?} must cost exactly 1 credit");
+        }
+    }
+
+    // -- stamp_http_decision ---------------------------------------------
+
+    fn fr(status: u16, html: &str) -> FetchResult {
+        FetchResult {
+            url: "https://example.com".to_string(),
+            final_url: None,
+            status_code: status,
+            html: html.to_string(),
+            content_type: Some("text/html".to_string()),
+            raw_bytes: None,
+            rendered_with: None,
+            elapsed_ms: 0,
+            warning: None,
+            render_decision: None,
+            credit_cost: 0,
+            warnings: Vec::new(),
+            truncated: false,
+            deadline_exceeded: false,
+            captured_responses: Vec::new(),
+            screenshot: None,
+        }
+    }
+
+    #[test]
+    fn stamp_http_decision_pinned_http_is_user_pinned() {
+        let mut result = fr(200, "<html></html>");
+        stamp_http_decision(&mut result, Some("http"));
+        assert_eq!(result.credit_cost, 1);
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::UserPinned {
+                renderer: RendererKind::Http
+            })
+        );
+    }
+
+    #[test]
+    fn stamp_http_decision_no_requested_renderer_is_auto_default() {
+        let mut result = fr(200, "<html></html>");
+        stamp_http_decision(&mut result, None);
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::AutoDefault {
+                chosen: RendererKind::Http
+            })
+        );
+    }
+
+    #[test]
+    fn stamp_http_decision_pinned_to_a_different_renderer_is_still_auto_default() {
+        // Only an explicit `"http"` pin counts as UserPinned here — the HTTP
+        // tier serving a request that pinned "chrome" (e.g. chrome unavailable)
+        // is not the user's choice, so it must not be mislabeled as one.
+        let mut result = fr(200, "<html></html>");
+        stamp_http_decision(&mut result, Some("chrome"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::AutoDefault {
+                chosen: RendererKind::Http
+            })
+        );
+    }
+
+    #[test]
+    fn stamp_http_decision_is_idempotent_when_already_set() {
+        let mut result = fr(200, "<html></html>");
+        result.render_decision = Some(RenderDecision::UserPinned {
+            renderer: RendererKind::Chrome,
+        });
+        result.credit_cost = 42;
+        stamp_http_decision(&mut result, Some("http"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::UserPinned {
+                renderer: RendererKind::Chrome
+            }),
+            "must not overwrite a decision a caller already stamped"
+        );
+        assert_eq!(result.credit_cost, 42, "must not touch credit_cost either");
+    }
+
+    // -- has_recovery_tier ------------------------------------------------
+
+    fn named_mock(name: &'static str) -> Arc<dyn PageFetcher> {
+        Arc::new(MockFetcher {
+            name,
+            behavior: MockBehavior::Ok(String::new()),
+        })
+    }
+
+    #[test]
+    fn has_recovery_tier_true_when_chrome_proxy_constructed() {
+        let cfg = RendererConfig::default();
+        assert!(has_recovery_tier(
+            &cfg,
+            &[named_mock("chrome_proxy")],
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn has_recovery_tier_true_when_camoufox_included_in_auto() {
+        let cfg = RendererConfig {
+            camoufox: Some(crw_core::config::CamoufoxEndpoint {
+                base_url: "http://127.0.0.1:9377".into(),
+                api_key: String::new(),
+                include_in_auto: true,
+            }),
+            ..Default::default()
+        };
+        assert!(has_recovery_tier(
+            &cfg,
+            &[named_mock("camoufox")],
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn has_recovery_tier_false_when_camoufox_excluded_from_auto() {
+        // A camoufox tier configured for pinned-only use (include_in_auto =
+        // false) must NOT count as a recovery tier for the auto ladder.
+        let cfg = RendererConfig {
+            camoufox: Some(crw_core::config::CamoufoxEndpoint {
+                base_url: "http://127.0.0.1:9377".into(),
+                api_key: String::new(),
+                include_in_auto: false,
+            }),
+            ..Default::default()
+        };
+        assert!(!has_recovery_tier(
+            &cfg,
+            &[named_mock("camoufox")],
+            false,
+            false
+        ));
+    }
+
+    #[test]
+    fn has_recovery_tier_true_via_cloak_arm_alone() {
+        let cfg = RendererConfig::default();
+        assert!(has_recovery_tier(&cfg, &[], true, false));
+    }
+
+    #[test]
+    fn has_recovery_tier_true_via_http_fallback_proxy_alone() {
+        let cfg = RendererConfig::default();
+        assert!(has_recovery_tier(&cfg, &[], false, true));
+    }
+
+    #[test]
+    fn has_recovery_tier_false_when_nothing_available() {
+        let cfg = RendererConfig::default();
+        assert!(!has_recovery_tier(&cfg, &[], false, false));
+    }
+
+    #[test]
+    fn has_recovery_tier_chrome_alone_does_not_count() {
+        // Plain "chrome" is the primary ladder tier, not a recovery arm — it
+        // egresses direct and cannot clear an IP-reputation block on its own.
+        let cfg = RendererConfig::default();
+        assert!(!has_recovery_tier(
+            &cfg,
+            &[named_mock("chrome")],
+            false,
+            false
+        ));
+    }
+
+    // -- is_fingerprint_vendor_wall -----------------------------------------
+
+    #[test]
+    fn vendor_wall_cf_challenge_flag_alone_is_true() {
+        assert!(is_fingerprint_vendor_wall(true, None, AntibotSignal::None));
+    }
+
+    #[test]
+    fn vendor_wall_datadome_vendor_block_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            Some("datadome"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_perimeterx_vendor_block_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            Some("perimeterx"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_kasada_vendor_block_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            Some("kasada"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_akamai_vendor_block_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            Some("akamai"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_imperva_vendor_block_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            Some("imperva"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_cloudflare_vendor_block_string_is_deliberately_excluded() {
+        // Cloudflare is matched via the `cf_challenge` flag, not the
+        // `vendor_block` string — otherwise a CF error-1020 IP block (which a
+        // residential egress CAN recover) would be wrongly suppressed.
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            Some("cloudflare"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_sucuri_vendor_block_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            Some("sucuri"),
+            AntibotSignal::None
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_cloudflare_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Cloudflare
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_datadome_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Datadome
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_perimeterx_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::PerimeterX
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_akamai_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Akamai
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_imperva_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Imperva
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_kasada_is_true() {
+        assert!(is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Kasada
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_sucuri_is_not_a_wall() {
+        // Sucuri / NetworkSecurity / GenericBlock / RateLimited /
+        // StructuralFailure are IP-reputation-style blocks a residential
+        // egress DOES recover, so they must stay out.
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Sucuri
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_network_security_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::NetworkSecurity
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_rate_limited_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::RateLimited
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_generic_block_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::GenericBlock
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_structural_failure_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::StructuralFailure
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_antibot_signal_vercel_is_not_a_wall() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::Vercel
+        ));
+    }
+
+    #[test]
+    fn vendor_wall_all_clear_is_false() {
+        assert!(!is_fingerprint_vendor_wall(
+            false,
+            None,
+            AntibotSignal::None
+        ));
+    }
+
+    // -- is_origin_navigation_failure ---------------------------------------
+
+    #[test]
+    fn origin_nav_failure_target_unreachable_is_true() {
+        assert!(is_origin_navigation_failure(&CrwError::TargetUnreachable(
+            "dead".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_renderer_error_navigation_failed_is_true() {
+        assert!(is_origin_navigation_failure(&CrwError::RendererError(
+            "Navigation failed: net::ERR_CONNECTION_RESET".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_renderer_error_net_err_is_case_insensitive() {
+        assert!(is_origin_navigation_failure(&CrwError::RendererError(
+            "NET::ERR_NAME_NOT_RESOLVED".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_renderer_error_outbound_check_unavailable_is_true() {
+        assert!(is_origin_navigation_failure(&CrwError::RendererError(
+            "Outbound destination check unavailable: DNS timeout".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_renderer_error_unrelated_message_is_false() {
+        // An internal fault (pool exhausted) must NOT be attributed to the
+        // origin — doing so would blame the caller for our own outage.
+        assert!(!is_origin_navigation_failure(&CrwError::RendererError(
+            "CDP pool exhausted, no browser slots available".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_timeout_is_true() {
+        // A JS-tier timeout is "absence of evidence, not evidence against" the
+        // HTTP tier's already-verified TargetUnreachable finding.
+        assert!(is_origin_navigation_failure(&CrwError::Timeout(5_000)));
+    }
+
+    #[test]
+    fn origin_nav_failure_http_error_is_false() {
+        assert!(!is_origin_navigation_failure(&CrwError::HttpError(
+            "connection reset".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_unrelated_variant_is_false() {
+        assert!(!is_origin_navigation_failure(&CrwError::RateLimited));
+    }
+
+    // -- is_soft_block_status -----------------------------------------------
+
+    #[test]
+    fn soft_block_status_covers_every_documented_code() {
+        for code in [401, 403, 404, 405, 406, 410, 412, 429, 451, 500, 503] {
+            assert!(is_soft_block_status(code), "{code} should be soft-block");
+        }
+    }
+
+    // -- soft_block_warrants_js ---------------------------------------------
+
+    const HYDRATABLE_404: &str =
+        r#"<html><body><div id="root"></div><script src="/_next/app.js"></script></body></html>"#;
+    const INERT_404: &str = "<html><body>status 404</body></html>";
+
+    #[test]
+    fn body_gated_statuses_escalate_only_when_the_body_can_hydrate() {
+        for code in [404, 410, 500] {
+            assert!(
+                soft_block_warrants_js(code, HYDRATABLE_404),
+                "{code} with a script bundle is the case the ladder exists for"
+            );
+            assert!(
+                !soft_block_warrants_js(code, INERT_404),
+                "{code} with nothing to hydrate must not spend the ladder"
+            );
+        }
+    }
+
+    #[test]
+    fn other_soft_blocks_escalate_regardless_of_body() {
+        // These can hide a real page behind a wall the browser clears, so the
+        // body says nothing about whether the ladder is worth it.
+        for code in [401, 403, 405, 406, 412, 429, 451, 503] {
+            assert!(
+                soft_block_warrants_js(code, INERT_404),
+                "{code} must keep escalating on an inert body"
+            );
+        }
+    }
+
+    #[test]
+    fn non_soft_block_statuses_never_escalate_through_this_gate() {
+        for code in [200, 301, 400, 402, 502] {
+            assert!(!soft_block_warrants_js(code, HYDRATABLE_404));
+        }
+    }
+
+    #[test]
+    fn soft_block_status_excludes_success_redirect_and_neighboring_codes() {
+        for code in [
+            200, 201, 204, 301, 302, 304, 400, 402, 407, 408, 409, 411, 413, 420, 428, 430, 450,
+            452, 499, 501, 502, 504, 520, 599,
+        ] {
+            assert!(
+                !is_soft_block_status(code),
+                "{code} must not be treated as soft-block"
+            );
+        }
+    }
+
+    // -- renderer_can_screenshot ---------------------------------------------
+
+    #[test]
+    fn can_screenshot_allowlist_true() {
+        for name in ["chrome", "chrome_proxy", "playwright"] {
+            assert!(renderer_can_screenshot(name), "{name} should capture");
+        }
+    }
+
+    #[test]
+    fn can_screenshot_allowlist_false() {
+        for name in ["lightpanda", "camoufox", "cloak", "http", "unknown", ""] {
+            assert!(!renderer_can_screenshot(name), "{name} should not capture");
+        }
+    }
+
+    #[test]
+    fn can_screenshot_is_case_sensitive() {
+        assert!(!renderer_can_screenshot("Chrome"));
+    }
+
+    // -- screenshot task-locals ------------------------------------------
+
+    #[test]
+    fn screenshot_state_defaults_to_absent_outside_any_scope() {
+        assert!(!screenshot_requested());
+        assert!(current_screenshot_req().is_none());
+    }
+
+    #[tokio::test]
+    async fn screenshot_state_true_inside_a_some_scope() {
+        REQUEST_SCREENSHOT
+            .scope(Some(ScreenshotReq { full_page: true }), async {
+                assert!(screenshot_requested());
+                let req = current_screenshot_req().expect("expected Some");
+                assert!(req.full_page);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn screenshot_state_full_page_false_is_preserved() {
+        REQUEST_SCREENSHOT
+            .scope(Some(ScreenshotReq { full_page: false }), async {
+                let req = current_screenshot_req().expect("expected Some");
+                assert!(!req.full_page);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn screenshot_state_false_inside_an_explicit_none_scope() {
+        REQUEST_SCREENSHOT
+            .scope(None, async {
+                assert!(!screenshot_requested());
+                assert!(current_screenshot_req().is_none());
+            })
+            .await;
+    }
+
+    // -- is_html_like_content_type: additional edge cases --------------------
+
+    #[test]
+    fn html_like_uppercase_is_normalized() {
+        assert!(is_html_like_content_type(Some("TEXT/HTML")));
+    }
+
+    #[test]
+    fn html_like_surrounding_whitespace_is_trimmed() {
+        assert!(is_html_like_content_type(Some("  text/html  ")));
+    }
+
+    #[test]
+    fn html_like_xml_variants_are_eligible() {
+        assert!(is_html_like_content_type(Some("application/xml")));
+        assert!(is_html_like_content_type(Some("text/xml")));
+    }
+
+    #[test]
+    fn html_like_rss_and_json_ld_are_not_eligible() {
+        assert!(!is_html_like_content_type(Some("application/rss+xml")));
+        assert!(!is_html_like_content_type(Some("application/ld+json")));
+    }
+
+    #[test]
+    fn html_like_content_type_with_charset_param_is_rejected() {
+        // BUG: a real server almost always appends `; charset=...` to
+        // `text/html`, and this function only matches the type EXACTLY —
+        // so a legitimate HTML response with a charset parameter is
+        // classified as "cannot be improved by a browser" and never gets a
+        // chance to escalate on an empty-2xx anti-bot shell. Asserting
+        // current behavior per the task rules (production code left
+        // untouched); reported in the summary.
+        assert!(!is_html_like_content_type(Some("text/html; charset=utf-8")));
+        assert!(!is_html_like_content_type(Some("text/html;charset=UTF-8")));
+    }
+
+    // =====================================================================
+    // classify_js_attempt: deterministic single-attempt classification.
+    // Every expected field below was traced through `crw_extract::antibot::
+    // classify` by hand (see PR discussion / RULES.md) rather than guessed,
+    // since that classifier also feeds `hard_block`/`acceptable` here.
+    // =====================================================================
+
+    #[test]
+    fn classify_js_attempt_accepts_rich_200_html() {
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, &rich_html("PAGE-")));
+        assert!(class.acceptable);
+        assert!(!class.hard_block);
+        assert!(!class.is_status_blocked);
+        assert!(!class.unrecoverable_wall);
+        assert_eq!(class.antibot.signal, AntibotSignal::None);
+    }
+
+    #[test]
+    fn classify_js_attempt_403_is_hard_block_via_generic_antibot_signal() {
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(403, &rich_html("PAGE-")));
+        assert!(class.is_status_blocked);
+        assert!(class.hard_block);
+        assert!(!class.acceptable);
+        assert!(class.antibot_blocked);
+        assert_eq!(class.antibot.signal, AntibotSignal::GenericBlock);
+        assert!(
+            !class.unrecoverable_wall,
+            "a generic 403 block is IP-reputation-shaped, not a fingerprint wall"
+        );
+    }
+
+    #[test]
+    fn classify_js_attempt_404_is_status_blocked_but_not_hard_block() {
+        // 404 sits in the soft-block/`is_status_blocked` set but NOT in the
+        // narrower `hard_block` status subset (401|403|429|503) — the two
+        // sets deliberately diverge, and plain content with a 404 doesn't
+        // trip the antibot classifier either.
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(404, &rich_html("PAGE-")));
+        assert!(class.is_status_blocked);
+        assert!(!class.hard_block);
+        assert!(!class.acceptable);
+        assert_eq!(class.antibot.signal, AntibotSignal::None);
+    }
+
+    #[test]
+    fn classify_js_attempt_429_is_deterministically_rate_limited() {
+        // `crw_extract::antibot::classify` special-cases HTTP 429 with an
+        // unconditional early return, independent of body content.
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(429, &rich_html("PAGE-")));
+        assert!(class.is_status_blocked);
+        assert!(class.hard_block);
+        assert!(!class.acceptable);
+        assert_eq!(class.antibot.signal, AntibotSignal::RateLimited);
+        assert!(!class.unrecoverable_wall);
+    }
+
+    #[test]
+    fn classify_js_attempt_521_is_hard_block_and_unrecoverable_wall() {
+        // `classify` special-cases HTTP 521 as Cloudflare unconditionally.
+        // 521 is in the hard_block 520..=530 range but NOT in the
+        // `is_status_blocked` set, and a Cloudflare antibot signal makes it
+        // an unrecoverable fingerprint wall regardless of body content.
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(521, &rich_html("PAGE-")));
+        assert!(!class.is_status_blocked);
+        assert!(class.hard_block);
+        assert!(!class.acceptable);
+        assert_eq!(class.antibot.signal, AntibotSignal::Cloudflare);
+        assert!(class.unrecoverable_wall);
+    }
+
+    #[test]
+    fn classify_js_attempt_generic_bot_wall_phrase_is_hard_block_not_unrecoverable() {
+        let html = format!(
+            "<html><body><p>Access Denied. You don't have permission to access \
+             this resource on this server.{}</p></body></html>",
+            "x".repeat(50)
+        );
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, &html));
+        assert!(class.is_bot_wall);
+        assert!(class.hard_block);
+        assert!(!class.acceptable);
+        assert!(!class.is_status_blocked);
+        assert!(
+            !class.unrecoverable_wall,
+            "a generic bot-wall phrase is exactly the class a residential egress recovers"
+        );
+    }
+
+    #[test]
+    fn classify_js_attempt_nextjs_error_boundary_is_hard_block_via_structural_signal() {
+        // Non-obvious: `failed_render` alone does not drive `hard_block` — it
+        // is the antibot structural-integrity check (no <p>/<article>/... tag
+        // in a small page) that flags this shell and makes it a hard block.
+        let bad_html = format!(
+            "<html><body><div id=\"__next-error-0\">{}</div></body></html>",
+            "x".repeat(200)
+        );
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, &bad_html));
+        assert_eq!(
+            class.failed_render,
+            Some(detector::FailedRenderReason::NextJsClientError)
+        );
+        assert!(!class.acceptable);
+        assert!(class.hard_block);
+        assert_eq!(class.antibot.signal, AntibotSignal::StructuralFailure);
+        assert!(!class.unrecoverable_wall);
+    }
+
+    // =====================================================================
+    // FallbackRenderer misc surface: js_capable, supports_screenshot,
+    // check_health, proxy plumbing, shutdown, Debug.
+    // =====================================================================
+
+    #[test]
+    fn js_capable_false_with_no_renderers_and_no_auto_egress() {
+        let cfg = base_cfg(RendererMode::None);
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap();
+        assert!(!r.js_capable());
+    }
+
+    #[test]
+    fn js_capable_true_with_a_js_renderer() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome")]);
+        assert!(r.js_capable());
+    }
+
+    #[test]
+    fn js_capable_true_via_auto_egress_escalation_alone() {
+        let mut r = make_renderer_with_mocks(vec![]);
+        r.auto_egress_escalation = true;
+        assert!(r.js_capable());
+    }
+
+    #[test]
+    fn supports_screenshot_true_for_chrome() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome")]);
+        assert!(r.supports_screenshot());
+    }
+
+    #[test]
+    fn supports_screenshot_true_for_chrome_proxy() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome_proxy")]);
+        assert!(r.supports_screenshot());
+    }
+
+    #[test]
+    fn supports_screenshot_false_for_lightpanda_only() {
+        let r = make_renderer_with_mocks(vec![named_mock("lightpanda")]);
+        assert!(!r.supports_screenshot());
+    }
+
+    #[tokio::test]
+    async fn check_health_reports_http_and_every_js_renderer() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome"), named_mock("lightpanda")]);
+        let health = r.check_health().await;
+        assert_eq!(health.len(), 3);
+        assert_eq!(health.get("http"), Some(&true));
+        assert_eq!(health.get("chrome"), Some(&true));
+        assert_eq!(health.get("lightpanda"), Some(&true));
+    }
+
+    #[test]
+    fn pick_proxy_none_without_a_rotator() {
+        let cfg = base_cfg(RendererMode::None);
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap();
+        assert!(r.pick_proxy(Some("example.com")).is_none());
+        assert!(r.pick_proxy_for_url("https://example.com/x").is_none());
+    }
+
+    #[test]
+    fn pick_proxy_some_with_a_configured_rotator() {
+        let cfg = base_cfg(RendererMode::None);
+        let rotator = crw_core::ProxyRotator::build(
+            &[],
+            Some("http://proxy.example:8080"),
+            crw_core::ProxyRotation::StickyPerHost,
+        )
+        .unwrap()
+        .unwrap();
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default())
+            .unwrap()
+            .with_proxy_rotator(Some(Arc::new(rotator)))
+            .unwrap();
+        assert!(r.pick_proxy(Some("example.com")).is_some());
+        assert!(r.pick_proxy_for_url("https://example.com/x").is_some());
+    }
+
+    #[tokio::test]
+    async fn shutdown_chrome_pool_is_a_safe_noop_without_pools() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome")]);
+        // Must return promptly and not panic even though no real pool exists.
+        r.shutdown_chrome_pool(Duration::from_millis(10)).await;
+    }
+
+    #[test]
+    fn with_host_limits_builder_chains_without_panicking() {
+        let cfg = base_cfg(RendererMode::None);
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default())
+            .unwrap()
+            .with_host_limits(2.5, 3, 1);
+        assert!(!r.js_capable());
+    }
+
+    #[test]
+    fn debug_fmt_lists_configured_renderer_names() {
+        let r = make_renderer_with_mocks(vec![named_mock("chrome"), named_mock("lightpanda")]);
+        let debug = format!("{r:?}");
+        assert!(debug.contains("chrome"));
+        assert!(debug.contains("lightpanda"));
+        assert!(debug.contains("http"));
+    }
+
+    // =====================================================================
+    // 429 status: must fall through the ladder rather than hard-failing.
+    // =====================================================================
+
+    #[tokio::test]
+    async fn js_tier_429_with_no_next_tier_falls_through_instead_of_erroring() {
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::OkStatus(429, rich_html("RATE-LIMITED-")),
+        }) as Arc<dyn PageFetcher>;
+        let r = make_renderer_with_mocks(vec![chrome]);
+
+        let result = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                None,
+                tdl(),
+            )
+            .await
+            .expect("a 429 with content must fall through, not error");
+        let warning = result
+            .warning
+            .expect("expected a warning explaining the 429");
+        assert!(
+            warning.contains("chrome") && warning.contains("429"),
+            "warning should name renderer + status: {warning}"
+        );
+    }
+
+    #[tokio::test]
+    async fn js_tier_escalates_on_429_status() {
+        let lp = Arc::new(MockFetcher {
+            name: "lightpanda",
+            behavior: MockBehavior::OkStatus(429, rich_html("RATE-LIMITED-")),
+        }) as Arc<dyn PageFetcher>;
+        let chrome = Arc::new(MockFetcher {
+            name: "chrome",
+            behavior: MockBehavior::Ok(rich_html("CHROME-")),
+        }) as Arc<dyn PageFetcher>;
+        let r = make_renderer_with_mocks(vec![lp, chrome]);
+
+        let result = r
+            .fetch(
+                "https://example.com",
+                &HashMap::new(),
+                Some(true),
+                None,
+                Some("auto"),
+                tdl(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            result.html.contains("CHROME-"),
+            "expected chrome output after lightpanda 429"
+        );
+        assert_eq!(result.status_code, 200);
+    }
+
+    // =====================================================================
+    // html_body_text_len: additional boundary / malformed-input coverage.
+    // =====================================================================
+
+    #[test]
+    fn body_text_len_counts_unicode_chars_and_collapses_whitespace() {
+        let html = "<html><body><p>h\u{e9}llo w\u{f6}rld \u{1f389}\u{1f389}</p></body></html>";
+        assert_eq!(html_body_text_len(html), 14);
+    }
+
+    #[test]
+    fn body_text_len_handles_very_long_input_without_panicking() {
+        let html = format!("<html><body>{}</body></html>", "a".repeat(100_000));
+        assert_eq!(html_body_text_len(&html), 100_000);
+    }
+
+    #[test]
+    fn body_text_len_ignores_nesting_depth() {
+        let html = format!(
+            "<html><body>{}text{}</body></html>",
+            "<div>".repeat(500),
+            "</div>".repeat(500)
+        );
+        assert_eq!(html_body_text_len(&html), 4);
+    }
+
+    #[test]
+    fn body_text_len_stops_at_an_unterminated_tag() {
+        // A tag opened but never closed (truncated response) must not panic;
+        // everything from the stray `<` onward is silently dropped as "in tag".
+        let html = "<html><body>hello world<sp";
+        assert_eq!(html_body_text_len(html), 11);
+    }
+
+    // =====================================================================
+    // Second pass: remaining status-code enumeration, real vendor-block
+    // fixtures reused from the escalation tests above, and a few more
+    // pure-function boundaries.
+    // =====================================================================
+
+    #[test]
+    fn classify_js_attempt_401_is_hard_block_like_403() {
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(401, &rich_html("PAGE-")));
+        assert!(class.is_status_blocked);
+        assert!(class.hard_block);
+        assert!(!class.acceptable);
+    }
+
+    #[test]
+    fn classify_js_attempt_soft_block_codes_outside_hard_block_subset() {
+        // 404/405/406/410/412/451/500 are soft-block (`is_status_blocked`) but
+        // NOT in the narrower hard_block subset (401|403|429|503|520-530), and
+        // plain content at these codes doesn't trip the antibot classifier
+        // either — the two escalation signals genuinely diverge here.
+        let r = make_renderer_with_mocks(vec![]);
+        for code in [404u16, 405, 406, 410, 412, 451, 500] {
+            let class = r.classify_js_attempt(&fr(code, &rich_html("PAGE-")));
+            assert!(class.is_status_blocked, "{code} should be status-blocked");
+            assert!(!class.hard_block, "{code} should not be hard_block");
+            assert!(!class.acceptable, "{code} should not be acceptable");
+            assert_eq!(
+                class.antibot.signal,
+                AntibotSignal::None,
+                "{code} with plain content should not trip antibot"
+            );
+        }
+    }
+
+    #[test]
+    fn classify_js_attempt_empty_body_is_placeholder_and_hard_block() {
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, "<html><body></body></html>"));
+        assert!(class.is_placeholder);
+        assert!(!class.acceptable);
+        assert!(
+            class.hard_block,
+            "near-empty 200 content trips antibot's StructuralFailure near-empty rule"
+        );
+        assert_eq!(class.antibot.signal, AntibotSignal::StructuralFailure);
+    }
+
+    #[test]
+    fn classify_js_attempt_loading_marker_is_placeholder() {
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, "<html><body>Loading...</body></html>"));
+        assert!(class.is_placeholder);
+        assert!(!class.acceptable);
+    }
+
+    #[test]
+    fn classify_js_attempt_text_len_matches_html_body_text_len() {
+        let html = rich_html("PAGE-");
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(200, &html));
+        assert_eq!(class.text_len, html_body_text_len(&html));
+        assert_eq!(class.text_len, "PAGE-".len() + 200);
+    }
+
+    #[test]
+    fn classify_js_attempt_perimeterx_text_only_wall_is_unrecoverable() {
+        // Reuses the exact fixture proven in
+        // `chrome_proxy_suppressed_on_antibot_only_vendor_wall`: no
+        // `window._pxAppId` SDK marker, so the lighter `looks_like_vendor_block`
+        // detector misses it entirely — only `antibot::classify`'s text-based
+        // TIER2 pattern catches it, and it must be treated as an unrecoverable
+        // fingerprint wall (needs the stealth tier, not residential egress).
+        let px = format!(
+            "<html><body><h1>Access to This Page Has Been Blocked</h1>{}</body></html>",
+            "x".repeat(200)
+        );
+        let r = make_renderer_with_mocks(vec![]);
+        let class = r.classify_js_attempt(&fr(403, &px));
+        assert!(class.vendor_block.is_none());
+        assert_eq!(class.antibot.signal, AntibotSignal::PerimeterX);
+        assert!(class.antibot_blocked);
+        assert!(class.hard_block);
+        assert!(class.unrecoverable_wall);
+    }
+
+    // -- host_of: a few more boundary shapes ---------------------------------
+
+    #[test]
+    fn host_of_double_slash_path_does_not_confuse_host() {
+        assert_eq!(host_of("https://example.com//a//b"), "example.com");
+    }
+
+    #[test]
+    fn host_of_whitespace_only_string_returns_empty() {
+        assert_eq!(host_of("   "), "");
+    }
+
+    #[test]
+    fn host_of_unaffected_by_a_very_long_path() {
+        let url = format!("https://example.com/{}", "a".repeat(5_000));
+        assert_eq!(host_of(&url), "example.com");
+    }
+
+    // -- is_origin_navigation_failure: casing ---------------------------------
+
+    #[test]
+    fn origin_nav_failure_navigation_failed_is_case_insensitive() {
+        assert!(is_origin_navigation_failure(&CrwError::RendererError(
+            "NAVIGATION FAILED: could not reach host".into()
+        )));
+    }
+
+    #[test]
+    fn origin_nav_failure_net_err_substring_mid_sentence_matches() {
+        assert!(is_origin_navigation_failure(&CrwError::RendererError(
+            "chrome reported net::ERR_NAME_NOT_RESOLVED while loading".into()
+        )));
+    }
+
+    // -- is_html_like_content_type: casing ------------------------------------
+
+    #[test]
+    fn html_like_uppercase_xml_variants() {
+        assert!(is_html_like_content_type(Some("TEXT/XML")));
+        assert!(is_html_like_content_type(Some("Application/XHTML+XML")));
+    }
+
+    #[test]
+    fn html_like_multipart_form_data_is_not_eligible() {
+        assert!(!is_html_like_content_type(Some("multipart/form-data")));
+    }
+
+    // -- tier_timeouts_from: partial override --------------------------------
+
+    #[test]
+    fn tier_timeouts_from_partial_override_leaves_rest_on_page_timeout() {
+        let cfg = RendererConfig {
+            chrome_timeout_ms: Some(9_999),
+            ..Default::default()
+        };
+        let m = tier_timeouts_from(&cfg);
+        assert_eq!(m[&RendererKind::Chrome], Duration::from_millis(9_999));
+        // Unset timeouts fall back to page_timeout_ms (http/lightpanda) or
+        // their own documented default (chrome_proxy = chrome + 15s).
+        assert_eq!(
+            m[&RendererKind::Http],
+            Duration::from_millis(cfg.page_timeout_ms)
+        );
+        assert_eq!(
+            m[&RendererKind::Lightpanda],
+            Duration::from_millis(cfg.page_timeout_ms)
+        );
+        assert_eq!(
+            m[&RendererKind::ChromeProxy],
+            Duration::from_millis(cfg.chrome_proxy_timeout())
+        );
+    }
+
+    // -- stamp_http_decision: case sensitivity --------------------------------
+
+    #[test]
+    fn stamp_http_decision_pin_match_is_case_sensitive() {
+        let mut result = fr(200, "<html></html>");
+        stamp_http_decision(&mut result, Some("HTTP"));
+        assert_eq!(
+            result.render_decision,
+            Some(RenderDecision::AutoDefault {
+                chosen: RendererKind::Http
+            }),
+            "\"HTTP\" must not match the lowercase \"http\" pin"
+        );
+    }
+
+    // -- has_recovery_tier: order independence --------------------------------
+
+    #[test]
+    fn has_recovery_tier_finds_chrome_proxy_regardless_of_position() {
+        let cfg = RendererConfig::default();
+        let renderers = [
+            named_mock("lightpanda"),
+            named_mock("chrome"),
+            named_mock("chrome_proxy"),
+        ];
+        assert!(has_recovery_tier(&cfg, &renderers, false, false));
+    }
+
+    // -- FallbackRenderer misc: a few more ------------------------------------
+
+    #[test]
+    fn supports_screenshot_false_with_no_js_renderers() {
+        let cfg = base_cfg(RendererMode::None);
+        let r = FallbackRenderer::new(&cfg, "crw-test", None, &StealthConfig::default()).unwrap();
+        assert!(!r.supports_screenshot());
+    }
+
+    #[test]
+    fn js_renderer_names_preserves_construction_order() {
+        let r = make_renderer_with_mocks(vec![
+            named_mock("lightpanda"),
+            named_mock("chrome"),
+            named_mock("chrome_proxy"),
+        ]);
+        assert_eq!(
+            r.js_renderer_names(),
+            vec!["lightpanda", "chrome", "chrome_proxy"]
+        );
+    }
+
+    #[tokio::test]
+    async fn check_health_with_zero_js_renderers_still_reports_http() {
+        let r = make_renderer_with_mocks(vec![]);
+        let health = r.check_health().await;
+        assert_eq!(health.len(), 1);
+        assert_eq!(health.get("http"), Some(&true));
+    }
+}
+
+#[cfg(all(test, feature = "camoufox", feature = "cloak"))]
+mod camoufox_reserve_tests {
+    use super::camoufox_challenge_reserve_ms;
+    use crw_core::config::{
+        CLOAK_ARM_FLOOR_MS, CamoufoxEndpoint, CloakEndpoint, RendererConfig, RendererMode,
+    };
+
+    fn cfg(
+        mode: RendererMode,
+        camoufox_in_auto: bool,
+        cloak_base_url: &str,
+        recover_on_cf: bool,
+    ) -> RendererConfig {
+        RendererConfig {
+            mode,
+            camoufox: Some(CamoufoxEndpoint {
+                base_url: "http://camoufox:9377".to_string(),
+                include_in_auto: camoufox_in_auto,
+                ..Default::default()
+            }),
+            cloak: Some(CloakEndpoint {
+                base_url: cloak_base_url.to_string(),
+                ..Default::default()
+            }),
+            cloak_recover_on_cf: recover_on_cf,
+            ..Default::default()
+        }
+    }
+
+    /// The reserve exists only where the arm can fire after camoufox: auto
+    /// mode with camoufox in the ladder, a cloak endpoint held as the floor
+    /// gated recovery arm. A camoufox held out of auto, a camoufox mode, an
+    /// arm that fires on its own budget, or no cloak at all: no reserve.
+    #[test]
+    fn reserve_tracks_the_cloak_arm_floor_gate() {
+        let auto_in_ladder = cfg(RendererMode::Auto, true, "http://cloak:8000", false);
+        assert_eq!(
+            camoufox_challenge_reserve_ms(&auto_in_ladder),
+            Some(CLOAK_ARM_FLOOR_MS + crate::camoufox::POLL_HANDOFF_MS)
+        );
+        let recover_on_cf = cfg(RendererMode::Auto, true, "http://cloak:8000", true);
+        assert_eq!(camoufox_challenge_reserve_ms(&recover_on_cf), None);
+        let held_out_of_auto = cfg(RendererMode::Auto, false, "http://cloak:8000", false);
+        assert_eq!(camoufox_challenge_reserve_ms(&held_out_of_auto), None);
+        let camoufox_mode = cfg(RendererMode::Camoufox, true, "http://cloak:8000", false);
+        assert_eq!(camoufox_challenge_reserve_ms(&camoufox_mode), None);
+        let no_cloak = cfg(RendererMode::Auto, true, "  ", false);
+        assert_eq!(camoufox_challenge_reserve_ms(&no_cloak), None);
+        assert_eq!(
+            camoufox_challenge_reserve_ms(&RendererConfig::default()),
+            None
         );
     }
 }

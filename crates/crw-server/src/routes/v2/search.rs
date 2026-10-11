@@ -9,8 +9,9 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crw_core::error::CrwError;
-use crw_core::types::{ImageResult, SearchData, SearchRequest, SearchResult};
+use crw_core::types::{ImageResult, LlmUsage, SearchData, SearchRequest, SearchResult};
 
+use super::error::V2Error;
 use crate::error::AppError;
 use crate::routes::search::search_inner;
 use crate::state::AppState;
@@ -22,6 +23,15 @@ pub struct V2SearchResponse {
     pub data: V2SearchData,
     pub credits_used: u32,
     pub id: String,
+    /// Token usage for the LLM legs this search ran (summaries, answer).
+    ///
+    /// Additive to the frozen Firecrawl envelope, which their SDKs ignore, and
+    /// the same argument as `V2Document::llm_usage`: a caller metering managed
+    /// spend off this surface had no way to see what a search cost, because
+    /// the reshape below kept only `results`. `/v1/search` has always carried
+    /// it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub llm_usage: Option<LlmUsage>,
 }
 
 #[derive(Debug, Default, Serialize)]
@@ -35,10 +45,45 @@ pub struct V2SearchData {
     pub images: Option<Vec<ImageResult>>,
 }
 
+/// Firecrawl v2 `sources` / `categories` accept `[{ "type": "web" }]` as well
+/// as `["web"]`. Rewrite object entries to their `type` string. A source's
+/// `tbs` / `lang` is lifted to the top level when the body has none there, so
+/// the filter is not silently dropped. Entries without a string `type` are
+/// left as-is and fail deserialization with a clear error.
+// ponytail: the engine runs one query, so a lifted per-source `tbs` / `lang`
+// applies to every source, and `filter` / `country` / `location` are dropped
+// (unsupported at the top level too). Per-source options need per-source queries.
+fn flatten_typed_entries(v: &mut Value, key: &str) {
+    let Some(Value::Array(arr)) = v.get_mut(key) else {
+        return;
+    };
+    let mut lifted = serde_json::Map::new();
+    for entry in arr.iter_mut() {
+        let Value::Object(m) = entry else { continue };
+        let Some(t) = m.get("type").and_then(Value::as_str).map(str::to_string) else {
+            continue;
+        };
+        for field in ["tbs", "lang"] {
+            if let Some(val) = m.get(field) {
+                lifted.entry(field).or_insert_with(|| val.clone());
+            }
+        }
+        *entry = Value::String(t);
+    }
+    if let Some(obj) = v.as_object_mut() {
+        for (field, val) in lifted {
+            obj.entry(field).or_insert(val);
+        }
+    }
+}
+
 /// v2 `scrapeOptions.formats` may be objects; the v1 `SearchRequest` only
 /// accepts string formats. Rewrite the formats array to strings (lifting a
 /// `json` schema to `jsonSchema`) before deserializing into `SearchRequest`.
+/// Object-form `sources` / `categories` are flattened the same way.
 fn normalize_search_body(mut v: Value) -> Value {
+    flatten_typed_entries(&mut v, "sources");
+    flatten_typed_entries(&mut v, "categories");
     if let Some(opts) = v.get_mut("scrapeOptions").and_then(Value::as_object_mut)
         && let Some(Value::Array(arr)) = opts.get("formats").cloned()
     {
@@ -85,19 +130,113 @@ fn shape(results: SearchData) -> V2SearchData {
 pub async fn search(
     State(state): State<AppState>,
     body: Result<Json<Value>, JsonRejection>,
-) -> Result<Json<V2SearchResponse>, AppError> {
+) -> Result<Json<V2SearchResponse>, V2Error> {
     let Json(raw) = body.map_err(AppError::from)?;
     let normalized = normalize_search_body(raw);
     let req: SearchRequest = serde_json::from_value(normalized)
         .map_err(|e| CrwError::InvalidRequest(format!("Invalid search request: {e}")))?;
 
     let resp = search_inner(&state, req).await?;
-    let data = resp.data.map(|d| shape(d.results)).unwrap_or_default();
+    // Destructure rather than reshaping in place: `SearchResponseData` carries
+    // `llm_usage` next to `results`, and mapping straight to `shape(d.results)`
+    // dropped it on the floor.
+    let (data, llm_usage) = match resp.data {
+        Some(d) => (shape(d.results), d.llm_usage),
+        None => (V2SearchData::default(), None),
+    };
 
     Ok(Json(V2SearchResponse {
         success: true,
         data,
+        llm_usage,
         credits_used: 0,
         id: Uuid::new_v4().to_string(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crw_core::types::{SearchCategory, SearchSource, SearchTimeFilter};
+
+    fn usage(input: u32, output: u32) -> LlmUsage {
+        LlmUsage {
+            input_tokens: input,
+            output_tokens: output,
+            total_tokens: input + output,
+            estimated_cost_usd: None,
+            model: "DeepSeek-V4-Pro".to_string(),
+            provider: "openai-compatible".to_string(),
+            cache_hit_input_tokens: None,
+            cache_miss_input_tokens: None,
+            truncated: false,
+            calls: 1,
+            executed_summaries: 2,
+            answer_executed: true,
+        }
+    }
+
+    fn response(llm_usage: Option<LlmUsage>) -> V2SearchResponse {
+        V2SearchResponse {
+            success: true,
+            data: V2SearchData::default(),
+            llm_usage,
+            credits_used: 0,
+            id: "id".to_string(),
+        }
+    }
+
+    #[test]
+    fn v2_search_carries_llm_usage_on_the_wire() {
+        // `/v2/search` reshapes the inner response down to its results, which
+        // dropped the usage the summarize and answer legs reported. A caller
+        // metering managed spend on this surface could not see what a search
+        // cost. The key must be camelCase, because that is what reads it.
+        let wire = serde_json::to_value(response(Some(usage(1200, 340)))).unwrap();
+        let u = wire
+            .get("llmUsage")
+            .expect("llmUsage must reach the wire when a model ran");
+        assert_eq!(u.get("inputTokens").unwrap(), 1200);
+        assert_eq!(u.get("outputTokens").unwrap(), 340);
+        assert_eq!(u.get("executedSummaries").unwrap(), 2);
+        assert_eq!(u.get("answerExecuted").unwrap(), true);
+    }
+
+    #[test]
+    fn v2_search_omits_llm_usage_when_no_model_ran() {
+        // A plain search must keep the Firecrawl envelope byte-identical: no
+        // `"llmUsage": null` key appearing where their SDKs never saw one.
+        let wire = serde_json::to_value(response(None)).unwrap();
+        assert!(
+            wire.get("llmUsage").is_none(),
+            "a search with no LLM leg must not grow the key"
+        );
+    }
+
+    #[test]
+    fn v2_search_accepts_object_form_sources_and_categories() {
+        // Firecrawl v2 clients (e.g. Oh My Pi) send `sources: [{type: "web"}]`;
+        // that used to fail with `unknown variant 'type'`.
+        let body = serde_json::json!({
+            "query": "q",
+            "sources": [{"type": "web", "tbs": "qdr:w"}, "news"],
+            "categories": [{"type": "github"}],
+        });
+        let req: SearchRequest = serde_json::from_value(normalize_search_body(body)).unwrap();
+        assert_eq!(
+            req.sources,
+            Some(vec![SearchSource::Web, SearchSource::News])
+        );
+        assert_eq!(req.categories, Some(vec![SearchCategory::Github]));
+        assert_eq!(req.tbs, Some(SearchTimeFilter::Week));
+
+        // A top-level `tbs` wins over a per-source one.
+        let body = serde_json::json!({
+            "query": "q",
+            "tbs": "qdr:d",
+            "sources": [{"type": "web", "tbs": "qdr:y"}],
+        });
+        let req: SearchRequest = serde_json::from_value(normalize_search_body(body)).unwrap();
+        assert_eq!(req.tbs, Some(SearchTimeFilter::Day));
+    }
 }

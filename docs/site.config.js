@@ -12,14 +12,14 @@ export default {
     { label: "Docs", href: "/introduction" },
     { label: "API", href: "/rest-api" },
     { label: "MCP", href: "/mcp" },
-    { label: "GitHub", href: "https://github.com/us/crw", external: true },
+    { label: "GitHub", href: "https://github.com/fastcrw/crw", external: true },
   ],
 
   navTabs: [
     {
       label: "Start",
       href: "/quick-start",
-      match: ["introduction", "quick-start", "choose-endpoint", "authentication", "playground", "rest-api", "installation"],
+      match: ["introduction", "quick-start", "migrate-from-firecrawl", "choose-endpoint", "authentication", "playground", "rest-api", "installation"],
     },
     {
       label: "Endpoints",
@@ -34,7 +34,7 @@ export default {
     {
       label: "Guides",
       href: "/recipe-rag",
-      match: ["recipe-rag", "recipe-mcp-5min", "recipe-monitoring", "recipe-js-spa", "recipe-batch", "recipe-product-catalog", "recipe-pdf", "migrate-from-firecrawl", "troubleshooting"],
+      match: ["recipe-rag", "recipe-mcp-5min", "recipe-monitoring", "recipe-js-spa", "recipe-batch", "recipe-product-catalog", "recipe-pdf", "troubleshooting"],
     },
     {
       label: "Self-Host",
@@ -51,7 +51,7 @@ export default {
   quickLinks: [
     { title: "Playground", href: "https://fastcrw.com/playground", icon: "play", external: true },
     { title: "Get API Key", href: "https://fastcrw.com/register", icon: "key", external: true },
-    { title: "GitHub", href: "https://github.com/us/crw", icon: "github", external: true },
+    { title: "GitHub", href: "https://github.com/fastcrw/crw", icon: "github", external: true },
     { title: "Changelog", href: "/changelog", icon: "list" },
   ],
 
@@ -59,13 +59,14 @@ export default {
     {
       title: "Get Started",
       children: [
-        { title: "Introduction", slug: "introduction", icon: "rocket" },
+        { title: "Introduction", slug: "introduction", icon: "rocket", seoTitle: "Web Scraping, Search & Crawl API" },
         { title: "Quick Start", slug: "quick-start", icon: "play" },
+        { title: "Migrate from Firecrawl", slug: "migrate-from-firecrawl", icon: "git-branch" },
         { title: "Choose Your Endpoint", slug: "choose-endpoint", icon: "git-branch" },
         { title: "Authentication", slug: "authentication", icon: "key" },
         { title: "API Playground", slug: "playground", icon: "play" },
         { title: "API Overview", slug: "rest-api", icon: "server" },
-        { title: "Installation", slug: "installation", icon: "box" },
+        { title: "Installation", slug: "installation", icon: "box", seoTitle: "Install: CLI, Docker, or Self-Host" },
       ],
     },
     {
@@ -108,7 +109,6 @@ export default {
         { title: "Batch-Scrape a URL List", slug: "recipe-batch", icon: "layers" },
         { title: "Product Catalog Extraction", slug: "recipe-product-catalog", icon: "zap" },
         { title: "Parse PDF Reports", slug: "recipe-pdf", icon: "file-text" },
-        { title: "Migrate from Firecrawl", slug: "migrate-from-firecrawl", icon: "git-branch" },
         { title: "Troubleshooting / FAQ", slug: "troubleshooting", icon: "info" },
       ],
     },
@@ -120,6 +120,7 @@ export default {
         { title: "Configuration", slug: "configuration", icon: "settings" },
         { title: "Hardening", slug: "self-hosting-hardening", icon: "alert" },
         { title: "JS Rendering", slug: "js-rendering", icon: "zap" },
+        { title: "TLS-fingerprint walls", slug: "tls-fingerprint-walls", icon: "shield" },
         { title: "Proxies", slug: "proxies", icon: "shield" },
       ],
     },
@@ -154,16 +155,16 @@ export default {
         { label: "Changelog", href: "/changelog" },
       ]},
       { title: "Community", links: [
-        { label: "GitHub", href: "https://github.com/us/crw", external: true },
-        { label: "Issues", href: "https://github.com/us/crw/issues", external: true },
+        { label: "GitHub", href: "https://github.com/fastcrw/crw", external: true },
+        { label: "Issues", href: "https://github.com/fastcrw/crw/issues", external: true },
         { label: "Discord", href: "https://discord.gg/KNQBfFVc9J", external: true },
       ]},
       { title: "Legal", links: [
-        { label: "License (AGPL-3.0)", href: "https://github.com/us/crw/blob/main/LICENSE", external: true },
+        { label: "License (AGPL-3.0)", href: "https://github.com/fastcrw/crw/blob/main/LICENSE", external: true },
       ]},
     ],
     socials: [
-      { icon: "github", href: "https://github.com/us/crw" },
+      { icon: "github", href: "https://github.com/fastcrw/crw" },
       { icon: "discord", href: "https://discord.gg/KNQBfFVc9J" },
     ],
   },

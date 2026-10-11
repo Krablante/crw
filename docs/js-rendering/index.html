@@ -81,7 +81,7 @@
   <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" onload="this.onload=null;this.rel='stylesheet'">
   <noscript><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"></noscript>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" id="hljs-theme">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js" integrity="sha512-EBLzUL8XLl+va/zAsmXwS7Z2B1F9HUHkZwyS/VKwh3S7T/U0nF4BaU29EP/ZSf6zgiIxYAnKLu6bJ8dqpmX5uw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <link rel="stylesheet" href="/css/style.css">  <link rel="modulepreload" href="/js/app.js">
   <link rel="modulepreload" href="/js/search.js">
   <link rel="modulepreload" href="/site.config.js">
@@ -158,7 +158,7 @@ print(json.dumps(
     <p>The <code>crw</code> CLI projects directly to the title/url/snippet
       schema with <code>--json --fields</code> — no <code>jq</code> reshape
       needed:</p>
-<pre><code class="language-bash"># Install: brew install us/crw/crw  (or: cargo install crw-cli)
+<pre><code class="language-bash"># Install: brew install fastcrw/crw/crw  (or: cargo install crw-cli)
 crw search "renewable energy trends 2024" --json --fields title,url,snippet --limit 3
 
 # Available fields: title, url, description, snippet, position, score, category
@@ -189,9 +189,9 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
     <p>
       <code>pip install crw</code> ·
       <code>npx crw-mcp</code> ·
-      <code>brew install us/crw/crw</code> ·
+      <code>brew install fastcrw/crw/crw</code> ·
       <code>curl -fsSL https://fastcrw.com/install | sh</code> ·
-      <code>docker run -p 3000:3000 ghcr.io/us/crw:latest</code>
+      <code>docker run -p 3000:3000 ghcr.io/fastcrw/crw:latest</code>
     </p>
 
     <h2>Resources</h2>
@@ -202,8 +202,8 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
       <li><a href="https://www.npmjs.com/package/crw-mcp">MCP Server (npm)</a></li>
       <li><a href="https://pypi.org/project/crw/">Typed Python SDK</a></li>
       <li><a href="/agent-onboarding/SKILL.md">Agent Skills (SKILL.md)</a></li>
-      <li><a href="https://github.com/us/homebrew-crw">CLI (Homebrew tap)</a></li>
-      <li><a href="https://github.com/us/crw">GitHub</a></li>
+      <li><a href="https://github.com/fastcrw/homebrew-crw">CLI (Homebrew tap)</a></li>
+      <li><a href="https://github.com/fastcrw/crw">GitHub</a></li>
     </ul>
   </section>
   <style>
@@ -247,12 +247,12 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
         </button>
       </div>
       <div class="navbar-right">
-        <a href="https://github.com/us/crw" target="_blank" rel="noopener" class="navbar-github" id="navbar-github" aria-label="CRW on GitHub">
+        <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="navbar-github" id="navbar-github" aria-label="CRW on GitHub">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
-          <span>us/crw</span>
+          <span>fastcrw/crw</span>
         </a>
         <a href="https://fastcrw.com" target="_blank" rel="noopener" class="navbar-link">Status</a>
-        <a href="https://fastcrw.com/register" target="_blank" rel="noopener" class="navbar-signup">Sign Up</a>
+        <a href="https://fastcrw.com/register?ref=docs-js-rendering-nav" target="_blank" rel="noopener" class="navbar-signup">Sign Up</a>
         <button class="theme-toggle" id="theme-toggle" aria-label="Toggle theme">
           <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="5"></circle>
@@ -349,7 +349,8 @@ pool_size = 4</code></pre>
 <td>HTTP only</td>
 </tr>
 </tbody></table>
-<h2 id="global-default">Global default</h2>
+<div class="callout callout-note"><div class="callout-icon"></div><div class="callout-content">500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-js-rendering-inline" target="_blank" rel="noopener">Get your API key</a></div></div><h2 id="global-default">Global default</h2>
 <p>To force JS rendering for every request that doesn&#39;t specify <code>renderJs</code> explicitly, set <code>render_js_default</code> in your config:</p>
 <pre data-lang="toml"><code class="language-toml">[renderer]
 mode = &quot;chrome&quot;
@@ -397,9 +398,14 @@ CRW_RENDERER__FORCE_JS=true</code></pre>
 <td><code>camoufox</code></td>
 <td>Hard-pin to the opt-in Camoufox stealth tier (REST) — no fallback. Requires a build with <code>--features camoufox</code> and a configured <code>[renderer.camoufox]</code> endpoint</td>
 </tr>
+<tr>
+<td><code>impersonated-http</code></td>
+<td>Hard-pin to the Chrome-impersonating HTTP tier (real Chrome TLS/JA3/HTTP2 fingerprint via wreq, no JS engine), no fallback. Requires a build with <code>--features impersonated</code> (<code>GET /v1/capabilities</code> lists it when present); a wall-shaped result surfaces as an error rather than a billed success, while ordinary non-wall answers (a 404, a PDF, a thin page) come back as results. See <a href="/docs/tls-fingerprint-walls">TLS-fingerprint walls</a> for which site classes this helps with and how to tell a fingerprint wall from a JS gate or an IP-rate block</td>
+</tr>
 </tbody></table>
 <h3 id="pinned-implies-js">Pinned implies JS</h3>
-<p>A non-<code>auto</code> <code>renderer</code> value implies <code>renderJs:true</code>. If you set <code>renderJs:false</code> explicitly, the request stays HTTP-only and the pin is silently ignored — <code>renderJs:false</code> always wins. This means the availability check is also skipped when <code>renderJs:false</code> is set, so combinations like <code>{&quot;mode&quot;:&quot;none&quot;,&quot;renderJs&quot;:false,&quot;renderer&quot;:&quot;chrome&quot;}</code> are accepted.</p>
+<p>A non-<code>auto</code> browser <code>renderer</code> value implies <code>renderJs:true</code>. The one exception is <code>impersonated-http</code>: it never executes JS, so it implies nothing, and an explicit <code>renderJs:true</code> alongside it is rejected as contradictory.</p>
+<p>For browser pins, if you set <code>renderJs:false</code> explicitly, the request stays HTTP-only and the pin is silently ignored; <code>renderJs:false</code> always wins. This means the availability check is also skipped when <code>renderJs:false</code> is set with a browser pin, so combinations like <code>{&quot;mode&quot;:&quot;none&quot;,&quot;renderJs&quot;:false,&quot;renderer&quot;:&quot;chrome&quot;}</code> are accepted. An <code>impersonated-http</code> pin is validated regardless of <code>renderJs</code>, because it selects a transport rather than a rendering mode.</p>
 <h3 id="errors-and-validation">Errors and validation</h3>
 <p>If the named renderer isn&#39;t available in the server&#39;s pool, the request returns HTTP 400 immediately with <code>error_code: &quot;invalid_request&quot;</code> and a message listing the configured renderers:</p>
 <pre data-lang="json"><code class="language-json">{
@@ -516,8 +522,18 @@ build does not include it).</li>
    base_url = &quot;http://127.0.0.1:9377&quot;
    # api_key = &quot;...&quot;             # sent as `Authorization: Bearer` — only needed
    #                             # if you front the sidecar with an auth proxy
-   # include_in_auto = false     # default: stay OUT of the auto ladder
-   # camoufox_timeout_ms = 60000 # per-request REST budget (default 60s)</code></pre>
+   # include_in_auto = false     # default: stay OUT of the auto ladder</code></pre>
+<p>   The two camoufox budgets go in your existing <code>[renderer]</code> table (the one
+   that holds <code>mode</code>), not in <code>[renderer.camoufox]</code> and not in a second
+   <code>[renderer]</code> header. Under <code>[renderer.camoufox]</code> they are silently ignored
+   and the defaults stay in force.</p>
+<pre data-lang="toml"><code class="language-toml">[renderer]
+   mode = &quot;auto&quot;
+   # camoufox_timeout_ms = 60000 # per-request REST budget (default 60s)
+   # camoufox_challenge_wait_ms = 20000
+   #                             # ceiling for polling a tab while a Cloudflare-style
+   #                             # JS challenge clears itself (default 20s; 0 disables
+   #                             # the poll and reports the interstitial immediately)</code></pre>
 <h3 id="three-ways-to-use-it">Three ways to use it</h3>
 <table>
 <thead>
@@ -592,7 +608,7 @@ is skipped rather than failing every request.</p>
 <p>The included <code>docker-compose.yml</code> runs crw with a LightPanda sidecar:</p>
 <pre data-lang="yaml"><code class="language-yaml">services:
   crw:
-    image: ghcr.io/us/crw:latest
+    image: ghcr.io/fastcrw/crw:latest
     ports:
       - &quot;3000:3000&quot;
     environment:
@@ -615,8 +631,8 @@ is skipped rather than failing every request.</p>
         </div>
         <div class="toc-cta-title">Ready to scrape?</div>
         <div class="toc-cta-desc">Sign up and get 1000 free credits instantly. No credit card required.</div>
-        <a href="https://fastcrw.com/register" target="_blank" rel="noopener" class="toc-cta-btn primary">Get started, 1000 free credits</a>
-        <a href="https://github.com/us/crw" target="_blank" rel="noopener" class="toc-cta-btn outline">View on GitHub</a>
+        <a href="https://fastcrw.com/register?ref=docs-js-rendering-cta" target="_blank" rel="noopener" class="toc-cta-btn primary">Get started, 1000 free credits</a>
+        <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="toc-cta-btn outline">View on GitHub</a>
       </div>
     </aside>
   </div>
@@ -631,7 +647,7 @@ is skipped rather than failing every request.</p>
             <span>CRW</span>
           </div>
           <div class="footer-tagline">The base layer for agentic web intelligence.</div>
-          <div class="footer-socials"><a href="https://github.com/us/crw" target="_blank" rel="noopener" class="footer-social" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg></a></div>
+          <div class="footer-socials"><a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="footer-social" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg></a></div>
         </div>
         <div class="footer-col">
           <div class="footer-col-title">Product</div>
@@ -645,15 +661,15 @@ is skipped rather than failing every request.</p>
         <div class="footer-col">
           <div class="footer-col-title">Community</div>
           <div class="footer-col-links">
-            <a href="https://github.com/us/crw" target="_blank" rel="noopener">GitHub</a>
-            <a href="https://github.com/us/crw/issues" target="_blank" rel="noopener">Issues</a>
+            <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/fastcrw/crw/issues" target="_blank" rel="noopener">Issues</a>
             <a href="https://discord.gg/KNQBfFVc9J" target="_blank" rel="noopener">Discord</a>
           </div>
         </div>
         <div class="footer-col">
           <div class="footer-col-title">Legal</div>
           <div class="footer-col-links">
-            <a href="https://github.com/us/crw/blob/main/LICENSE" target="_blank" rel="noopener">License (AGPL-3.0)</a>
+            <a href="https://github.com/fastcrw/crw/blob/main/LICENSE" target="_blank" rel="noopener">License (AGPL-3.0)</a>
           </div>
         </div>
       </div>

@@ -2,14 +2,14 @@
   "openapi": "3.1.0",
   "info": {
     "title": "CRW REST API",
-    "version": "0.31.0",
-    "description": "Firecrawl-compatible web scraping, crawling, mapping, search, and extraction API. Hosted at https://api.fastcrw.com; self-host with `docker run -p 3000:3000 ghcr.io/us/crw:latest`.",
+    "version": "0.37.2",
+    "description": "Firecrawl-compatible web scraping, crawling, mapping, search, and extraction API. Hosted at https://api.fastcrw.com; self-host with `docker run -p 3000:3000 ghcr.io/fastcrw/crw:latest`.",
     "license": {
       "name": "AGPL-3.0",
       "url": "https://opensource.org/licenses/AGPL-3.0"
     },
     "contact": {
-      "url": "https://github.com/us/crw"
+      "url": "https://github.com/fastcrw/crw"
     }
   },
   "servers": [
@@ -630,7 +630,7 @@
                           "items": {
                             "type": "string"
                           },
-                          "description": "JS renderer tiers this instance constructed, in fallback order — reflects both the build features and the config. These are the values the per-request `renderer` pin accepts.",
+                          "description": "Renderer tiers this instance constructed, in fallback order, reflecting both the build features and the config. These are the values the per-request `renderer` pin accepts. Mostly JS tiers, plus the JS-less impersonated-http tier when that feature is built in.",
                           "example": [
                             "lightpanda",
                             "chrome"
@@ -1428,9 +1428,10 @@
               "chrome",
               "chrome_proxy",
               "playwright",
-              "camoufox"
+              "camoufox",
+              "impersonated-http"
             ],
-            "description": "Pin this request to a specific renderer. Non-auto implies renderJs:true unless renderJs:false is set."
+            "description": "Pin this request to a specific renderer. A non-auto browser tier implies renderJs:true unless renderJs:false is set. impersonated-http is a JS-less tier that presents a real Chrome TLS fingerprint; it never implies renderJs, and combining it with renderJs:true is rejected."
           },
           "deadlineMs": {
             "type": "integer",
@@ -1466,6 +1467,18 @@
             "type": "boolean",
             "default": false,
             "description": "Capture the whole page rather than the viewport, for `formats: [\"screenshot\"]`."
+          },
+          "maxAge": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0,
+            "default": 3600000,
+            "description": "How old a cached copy of this fetch may be, in milliseconds. 0 always fetches. Clamped to a 24 hour ceiling. Extraction options (formats, schema, selectors) are not part of the cache key, so a second pass over the same page reuses the fetch."
+          },
+          "storeInCache": {
+            "type": "boolean",
+            "default": true,
+            "description": "Set false to read the cache without writing to it."
           }
         }
       },
@@ -1672,6 +1685,14 @@
               },
               "strippedTrackingCount": {
                 "type": "integer"
+              },
+              "sitemaps": {
+                "description": "Sitemap documents discovered and parsed while mapping the site (e.g. /sitemap.xml, /sitemap_index.xml). Not included in links, because a sitemap file is not a page.",
+                "type": "array",
+                "items": {
+                  "type": "string",
+                  "format": "uri"
+                }
               }
             }
           }
@@ -1696,6 +1717,13 @@
             "type": "integer",
             "minimum": 0,
             "default": 2
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Custom HTTP request headers applied to every page the crawl fetches. On a browser render they apply to every request the page makes, subresources included, so avoid cross-origin-sensitive credentials here."
           },
           "scrapeOptions": {
             "$ref": "#/components/schemas/CrawlScrapeOptions"
@@ -1734,7 +1762,8 @@
               "chrome",
               "chrome_proxy",
               "playwright",
-              "camoufox"
+              "camoufox",
+              "impersonated-http"
             ]
           },
           "country": {
@@ -2519,6 +2548,13 @@
             "type": "integer",
             "minimum": 0,
             "description": "Milliseconds to wait after JS rendering on each page."
+          },
+          "headers": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "string"
+            },
+            "description": "Custom HTTP request headers applied to every page the crawl fetches. On a browser render they apply to every request the page makes, subresources included, so avoid cross-origin-sensitive credentials here."
           }
         }
       }

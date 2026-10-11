@@ -7,7 +7,7 @@ Use self-hosting when you want CRW running inside your own infrastructure. The h
 The shortest self-hosted path is Docker:
 
 ```bash
-docker run -p 3000:3000 ghcr.io/us/crw
+docker run -p 3000:3000 ghcr.io/fastcrw/crw
 ```
 
 Then make a local request:
@@ -17,6 +17,11 @@ curl -X POST http://localhost:3000/v1/scrape \
   -H "Content-Type: application/json" \
   -d '{"url":"https://example.com","formats":["markdown"]}'
 ```
+
+:::note
+500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-self-hosting-inline" target="_blank" rel="noopener">Get your API key</a>
+:::
 
 ## What You Get
 

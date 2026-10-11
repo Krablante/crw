@@ -1,6 +1,6 @@
 # crw-sdk
 
-TypeScript/JavaScript SDK for [CRW](https://github.com/us/crw) — the fast,
+TypeScript/JavaScript SDK for [CRW](https://github.com/fastcrw/crw) — the fast,
 Rust-native web data API. Use native `/v1` methods for new CRW integrations;
 Firecrawl v2 compatibility is available separately for migration work.
 
@@ -49,7 +49,7 @@ CRW_LOCAL=1 node app.js
 |---|---|---|
 | `scrape(url, opts?)` | Scrape one URL | both |
 | `crawl(url, opts?)` | Crawl a site (async, polled) | both |
-| `map(url, opts?)` | Discover URLs | both |
+| `map(url, opts?)` | Discover URLs (+ the site's `sitemaps`) | both |
 | `search(query, opts?)` | Web search (+ optional scrape) | both¹ |
 | `parseFile(bytes, opts?)` | PDF → markdown / structured JSON | both |
 | `extract({urls, schema?})` | Structured LLM extraction | HTTP |

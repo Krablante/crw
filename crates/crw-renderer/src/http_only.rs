@@ -11,7 +11,7 @@ use crate::traits::PageFetcher;
 /// previous 10 MB cap rejected legitimate large reports/PDFs (bench had a
 /// ~12 MB PDF mis-flagged as 502). 50 MB is generous enough for almost any
 /// document while still bounding memory use.
-const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
+pub(crate) const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
 /// TCP connect timeout for the renderer's HTTP tier. A healthy handshake is one
 /// RTT (well under a second even intercontinental); by SYN-retransmit timing a
 /// connect past ~2.5s means at least two dropped SYNs, i.e. a dead, blocked, or
@@ -29,7 +29,7 @@ const MAX_RESPONSE_BYTES: usize = 50 * 1024 * 1024;
 /// pathological origin, and crawl already skips an unreachable page gracefully. A
 /// per-caller connect timeout would need threading through the shared fetcher and
 /// is deliberately out of scope here.
-const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
+pub(crate) const HTTP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(2500);
 /// Overall request timeout for HTTP requests.
 const HTTP_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// One retry on transient errors. GET is idempotent so a single retry is safe;
@@ -244,7 +244,10 @@ fn ratelimit_proxy_url() -> Option<String> {
 /// fallback should react to. Detected by message (rustls/openssl surface these
 /// as opaque connect errors, so there is no typed predicate to match on).
 fn is_cert_error(e: &reqwest::Error) -> bool {
-    let mut src: Option<&(dyn std::error::Error + 'static)> = Some(e);
+    // Start at the source: the reqwest error's own Display is the kind string
+    // plus the request URL, so matching it could only ever false-positive on a
+    // target path that happens to mention certificates.
+    let mut src: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(e);
     while let Some(s) = src {
         let m = s.to_string().to_ascii_lowercase();
         if m.contains("certificate")
@@ -301,14 +304,23 @@ fn build_client(
     }
 
     if let Some(proxy_url) = proxy {
-        let p = reqwest::Proxy::all(proxy_url)
-            .map_err(|e| CrwError::ConfigError(format!("invalid proxy URL '{proxy_url}': {e}")))?;
+        let p = reqwest::Proxy::all(proxy_url).map_err(|e| {
+            // NEVER interpolate `proxy_url` itself: it carries `user:pass@`.
+            let redacted = crw_core::redact_proxy_url(proxy_url);
+            CrwError::ConfigError(format!(
+                "invalid proxy URL '{redacted}': {}",
+                crw_core::error::reqwest_message(e)
+            ))
+        })?;
         builder = builder.proxy(p);
     }
 
-    builder
-        .build()
-        .map_err(|e| CrwError::ConfigError(format!("failed to build HTTP client: {e}")))
+    builder.build().map_err(|e| {
+        CrwError::ConfigError(format!(
+            "failed to build HTTP client: {}",
+            crw_core::error::reqwest_message(e)
+        ))
+    })
 }
 
 /// Simple HTTP fetcher using reqwest. No JS rendering.
@@ -519,11 +531,11 @@ impl PageFetcher for HttpFetcher {
         let resp = loop {
             let remaining = deadline.remaining();
             if remaining.is_zero() {
-                // Already past the budget — report elapsed-since-call so the
-                // message reads "Timeout after Xms" instead of a useless 0.
-                return Err(CrwError::Timeout(
-                    (start.elapsed().as_millis().max(1)) as u64,
-                ));
+                // Past the budget. Report the budget the caller was given, not
+                // how long this call has been running: nothing was awaited here,
+                // so elapsed-since-call is a couple of milliseconds and reads as
+                // "Timeout after 1ms" to someone who asked for 30s.
+                return Err(CrwError::Timeout(deadline.requested_ms()));
             }
             // While trying the proxy first, hold back a FULL direct-rescue budget. A
             // HANGING proxy is the dangerous case: without the reserve it would eat
@@ -577,9 +589,9 @@ impl PageFetcher for HttpFetcher {
                     direct_rescue_used = true;
                     continue;
                 }
-                return Err(CrwError::Timeout(
-                    (start.elapsed().as_millis().max(1)) as u64,
-                ));
+                // Same rule as the budget check above: report the caller's
+                // budget, not the near-zero time spent inside this call.
+                return Err(CrwError::Timeout(deadline.requested_ms()));
             }
             let remaining = attempt_budget;
             // On the cert-error fallback path use the verification-disabled
@@ -889,10 +901,16 @@ impl PageFetcher for HttpFetcher {
                              reporting target_unreachable (was: http_error)"
                         );
                     }
-                    return Err(if e.is_connect() && (!use_proxy || direct_connect_failed) {
-                        CrwError::TargetUnreachable(format!("Could not reach {url}: {e}"))
+                    let unreachable = e.is_connect() && (!use_proxy || direct_connect_failed);
+                    // reqwest's " for url (...)" tail carries the request target, not
+                    // the proxy, so dropping it here is for uniformity with every other
+                    // site. `url` is the caller's own target and safe to echo, so both
+                    // arms name it themselves.
+                    let msg = crw_core::error::reqwest_message(e);
+                    return Err(if unreachable {
+                        CrwError::TargetUnreachable(format!("Could not reach {url}: {msg}"))
                     } else {
-                        CrwError::HttpError(e.to_string())
+                        CrwError::HttpError(format!("{url}: {msg}"))
                     });
                 }
             }
@@ -913,19 +931,8 @@ impl PageFetcher for HttpFetcher {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .map(|s| s.to_string());
-        let content_type = content_type_header
-            .as_deref()
-            .map(|s| s.split(';').next().unwrap_or(s).trim().to_lowercase());
-        // Charset from the Content-Type header (P1-1): pages served as Latin-1 /
-        // Windows-1252 would otherwise be UTF-8-lossy'd, turning each 0x80–0xFF
-        // byte into U+FFFD. Kept separately since `content_type` drops it.
-        let header_charset = content_type_header
-            .as_deref()
-            .and_then(charset_from_content_type);
 
         let challenge = challenge_header(resp.headers());
-
-        let is_pdf = content_type.as_deref() == Some("application/pdf");
 
         let final_url_str = resp.url().as_str().to_string();
 
@@ -951,11 +958,11 @@ impl PageFetcher for HttpFetcher {
         // failure needs a proxy that answers headers and then dies.
         let bytes = match tokio::time::timeout(
             deadline.remaining().max(crate::MIN_TIER_BUDGET),
-            resp.bytes(),
+            read_body_capped(resp, MAX_RESPONSE_BYTES),
         )
         .await
         {
-            Ok(r) => r.map_err(|e| CrwError::HttpError(e.to_string()))?,
+            Ok(r) => r?,
             Err(_) => {
                 return Err(CrwError::Timeout(
                     (start.elapsed().as_millis().max(1)) as u64,
@@ -963,33 +970,31 @@ impl PageFetcher for HttpFetcher {
             }
         };
 
-        if bytes.len() > MAX_RESPONSE_BYTES {
-            return Err(CrwError::HttpError(format!(
-                "Response too large: {} bytes (max {MAX_RESPONSE_BYTES})",
-                bytes.len()
-            )));
-        }
+        let result = build_http_fetch_result(
+            url,
+            status,
+            content_type_header.as_deref(),
+            challenge,
+            &final_url_str,
+            &bytes,
+            start.elapsed().as_millis() as u64,
+            "http",
+        )?;
 
-        let (html, raw_bytes) = if is_pdf {
-            (String::new(), Some(bytes.to_vec()))
-        } else {
-            (decode_html_bytes(&bytes, header_charset.as_deref()), None)
-        };
-
-        // SECOND WRITE HOOK — body-verdict blocks that carry no header and no
+        // SECOND WRITE HOOK: body-verdict blocks that carry no header and no
         // block status, which is how Wikimedia serves its datacenter-IP ban
         // (the canonical footer phrase in a `<body>`-less shell; see
         // `detector::looks_like_generic_bot_wall`). The header hook above cannot
         // see those, and the arm it sits in never fires for them, so without this
         // every URL on such a host re-climbs the whole doomed ladder.
         //
-        // Placed HERE rather than in `crate::fetch_inner` on purpose: this is the
-        // only point where the decoded body and the egress provenance
+        // Runs on the assembled result rather than mid-tail on purpose: this is
+        // the only point where the decoded body and the egress provenance
         // (`use_proxy` / `has_static_proxy`) are both in scope. Latching from the
         // renderer would be unable to tell a direct block from a proxied one, and
-        // a proxy-observed block would re-latch on every request — the TTL would
-        // never expire, so direct would never be re-probed and the host would be
-        // pinned to paid egress permanently.
+        // a proxy-observed block would re-latch on every request, so the TTL
+        // would never expire, direct would never be re-probed and the host would
+        // be pinned to paid egress permanently.
         //
         // Fingerprint walls are excluded: a residential IP does not clear a
         // Cloudflare managed challenge or a vendor SDK wall, so latching one only
@@ -998,16 +1003,16 @@ impl PageFetcher for HttpFetcher {
         // ponytail: `antibot::classify` deliberately does not run on this tier, so
         // a vendor wall recognisable only from visible text (a PerimeterX/Imperva
         // page with no SDK marker) is not excluded here and can latch for the
-        // 10-minute TTL. Bounded — the latch only reorders egress, never suppresses
+        // 10-minute TTL. Bounded: the latch only reorders egress, never suppresses
         // direct. Upgrade path if it ever matters: thread the classifier verdict
         // down instead of adding a second classify() call to this hot path.
         if !use_proxy
             && !self.has_static_proxy
-            && !is_pdf
+            && result.content_type.as_deref() != Some("application/pdf")
             && let Some(h) = &host
-            && crate::detector::looks_like_generic_bot_wall(&html)
-            && !crate::detector::looks_like_cloudflare_challenge(&html)
-            && crate::detector::looks_like_vendor_block(&html).is_none()
+            && crate::detector::looks_like_generic_bot_wall(&result.html, false)
+            && !crate::detector::looks_like_cloudflare_challenge(&result.html)
+            && crate::detector::looks_like_vendor_block(&result.html).is_none()
         {
             let eg = crate::egress::global();
             eg.note_block(h).await;
@@ -1021,37 +1026,7 @@ impl PageFetcher for HttpFetcher {
             );
         }
 
-        let final_url = if final_url_str != url {
-            Some(final_url_str)
-        } else {
-            None
-        };
-
-        Ok(FetchResult {
-            url: url.to_string(),
-            final_url,
-            status_code: status,
-            html,
-            content_type,
-            raw_bytes,
-            rendered_with: if is_pdf {
-                Some("pdf".to_string())
-            } else {
-                Some("http".to_string())
-            },
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            warning: challenge.map(|c| c.marker().to_string()),
-            render_decision: None,
-            credit_cost: 0,
-            warnings: challenge
-                .map(|c| vec![c.warning_text().to_string()])
-                .unwrap_or_default(),
-            truncated: false,
-            deadline_exceeded: false,
-            captured_responses: Vec::new(),
-            // HTTP-only path never renders or captures a screenshot.
-            screenshot: None,
-        })
+        Ok(result)
     }
 
     fn name(&self) -> &str {
@@ -1082,6 +1057,41 @@ fn charset_from_content_type(ct: &str) -> Option<String> {
     (!label.is_empty()).then(|| label.to_string())
 }
 
+/// Read a response body, refusing to buffer past `max` bytes.
+///
+/// The `Content-Length` pre-check at the call site is necessary but not
+/// sufficient: the header is absent on a chunked response and on a
+/// transport-decompressed one, so the cap has to be applied to the decoded
+/// bytes as they arrive. See [`crw_core::body::read_capped`].
+pub(crate) async fn read_body_capped(resp: reqwest::Response, max: usize) -> CrwResult<Vec<u8>> {
+    let (body, truncated) = crw_core::body::read_capped(resp.bytes_stream(), max)
+        .await
+        .map_err(|e| CrwError::HttpError(crw_core::error::reqwest_message(e)))?;
+    if truncated {
+        return Err(CrwError::HttpError(format!(
+            "Response too large: exceeds {max} bytes"
+        )));
+    }
+    Ok(body)
+}
+
+#[cfg(test)]
+pub(crate) fn serve_raw(head: impl Into<String>, body: Vec<u8>) -> String {
+    let head = head.into();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        use std::io::{Read, Write};
+
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0u8; 1024];
+        let _ = stream.read(&mut buf);
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&body);
+    });
+    format!("http://{addr}/")
+}
+
 /// Sniff a `<meta charset>` / `<meta http-equiv=content-type … charset=…>`
 /// declaration from the first ~2KB of an HTML document.
 fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
@@ -1096,6 +1106,34 @@ fn sniff_meta_charset(bytes: &[u8]) -> Option<String> {
         .unwrap_or(after.len());
     let label = &after[..end];
     (!label.is_empty()).then(|| label.to_string())
+}
+
+/// True when a response body is binary rather than text. A NUL byte in the
+/// first 1KB is the standard heuristic (it is the one git uses): no HTML, JSON,
+/// XML, CSV or plain-text document in a single-byte or UTF-8 encoding carries
+/// one, while ZIP containers (.docx/.xlsx/.pptx), images and archives hit one
+/// within a few bytes.
+///
+/// UTF-16 documents are legitimately NUL-rich, so a declared UTF-16 charset opts
+/// out. The verdict comes from `encoding_rs` rather than a substring test on the
+/// label, because `decode_html_bytes` resolves the HEADER label the same way and
+/// the two must not disagree about it: a hand-written list misses
+/// `charset=unicode` and `charset=csunicode`, both of which
+/// `Encoding::for_label` maps to UTF-16LE and classic IIS still emits.
+///
+/// The agreement stops at the header label. `decode_html_bytes` also falls back
+/// to a `<meta charset>` sniff, and lets `Encoding::decode` override the label
+/// from a BOM; neither is mirrored here. Both gaps need a wide encoding under a
+/// non-HTML content type to matter at all, since a declared HTML-ish type skips
+/// this function outright, and `sniff_meta_charset` cannot read UTF-16 anyway.
+pub(crate) fn looks_binary(bytes: &[u8], header_charset: Option<&str>) -> bool {
+    // `for_label` lowercases and trims the label itself, so no normalisation here.
+    if let Some(enc) = header_charset.and_then(|l| encoding_rs::Encoding::for_label(l.as_bytes()))
+        && (enc == encoding_rs::UTF_16LE || enc == encoding_rs::UTF_16BE)
+    {
+        return false;
+    }
+    bytes[..bytes.len().min(1024)].contains(&0)
 }
 
 /// Decode fetched HTML bytes to a `String` honoring the declared charset
@@ -1116,9 +1154,236 @@ fn decode_html_bytes(bytes: &[u8], header_charset: Option<&str>) -> String {
     }
 }
 
+/// Shared response tail for the two plain-HTTP fetchers (the reqwest
+/// [`HttpFetcher`] and the wreq `ImpersonatedFetcher`): size cap on the read
+/// body, content-type routing (the `%PDF-` sniff and relabel, the binary-body
+/// rejection), charset-aware decode, and [`FetchResult`] assembly. Each
+/// transport keeps its own send/retry machinery, response-metadata extraction,
+/// and tier-specific side effects (the egress latch below stays in
+/// `HttpFetcher::fetch`).
+///
+/// `tier_name` is the `rendered_with` label for non-PDF bodies (`"http"` or
+/// `"impersonated-http"`); a PDF always reports `"pdf"`, as both callers
+/// always did.
+// Eight scalar inputs is the honest shape here: a struct would just carry the
+// same fields once per caller. Same allowance as `scrape_url_inner`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_http_fetch_result(
+    url: &str,
+    status: u16,
+    content_type_header: Option<&str>,
+    challenge: Option<ChallengeHeader>,
+    final_url_str: &str,
+    bytes: &[u8],
+    elapsed_ms: u64,
+    tier_name: &str,
+) -> CrwResult<FetchResult> {
+    if bytes.len() > MAX_RESPONSE_BYTES {
+        return Err(CrwError::HttpError(format!(
+            "Response too large: {} bytes (max {MAX_RESPONSE_BYTES})",
+            bytes.len()
+        )));
+    }
+
+    let mut content_type =
+        content_type_header.map(|s| s.split(';').next().unwrap_or(s).trim().to_lowercase());
+    // Charset from the Content-Type header (P1-1): pages served as Latin-1 /
+    // Windows-1252 would otherwise be UTF-8-lossy'd, turning each 0x80–0xFF
+    // byte into U+FFFD. Kept separately since `content_type` drops it.
+    let header_charset = content_type_header.and_then(charset_from_content_type);
+
+    // Route on the actual bytes, not only on the declared type. Keying the
+    // PDF branch on `content_type == "application/pdf"` and treating
+    // EVERYTHING else as text means a body that is neither HTML nor a
+    // correctly-labelled PDF gets UTF-8-lossy'd and handed to the HTML
+    // extractor: a .docx/.xlsx/.pptx comes back as `markdown` beginning
+    // "PK\u{3}\u{4}...[Content_Types].xml" under `success: true`, which a
+    // caller cannot tell apart from a real scrape.
+    if bytes.starts_with(b"%PDF-") {
+        // A PDF served as octet-stream (or text/html). Relabel it so the
+        // downstream PDF branch in crw-crawl, which gates on the same
+        // content type, engages instead of extracting an empty body.
+        content_type = Some("application/pdf".to_string());
+    }
+    // Computed AFTER the relabel, so a sniffed PDF and a declared one are
+    // one case from here down rather than a disjunction repeated at every use.
+    let is_pdf = content_type.as_deref() == Some("application/pdf");
+    // The NUL test applies only when the origin did NOT declare an HTML-ish
+    // type. A page served as `text/html` with a stray NUL in it renders
+    // fine in a real browser (the HTML5 tokenizer maps NUL to U+FFFD), so
+    // rejecting one would cost a page we scrape today, and would hand any
+    // origin a one-byte way to shut the ladder down that costs it nothing
+    // with human visitors. An undeclared or empty type stays in scope: a
+    // body with no `Content-Type` at all is exactly what the sniff is for.
+    // `is_html_like_content_type` answers true for an empty type as well as
+    // for `None`, so the emptiness is checked here: an origin that sends a
+    // bare `Content-Type:` has declared nothing, and treating that as a
+    // declaration of HTML would let a .docx back through the hole this
+    // exists to close.
+    let declared_html = content_type
+        .as_deref()
+        .is_some_and(|ct| !ct.is_empty() && crate::is_html_like_content_type(Some(ct)));
+    let (html, raw_bytes) = if is_pdf {
+        (String::new(), Some(bytes.to_vec()))
+    } else if !declared_html && looks_binary(bytes, header_charset.as_deref()) {
+        // Logged rather than silent: this is the one path that returns a
+        // hard error without climbing the ladder, so if a class of real
+        // pages ever lands here it has to be visible in production.
+        tracing::info!(
+            url,
+            content_type = content_type.as_deref().unwrap_or("none"),
+            bytes = bytes.len(),
+            "binary body, returning unsupported content type without escalating"
+        );
+        return Err(CrwError::UnsupportedContentType(format!(
+            "{} ({} bytes): the body is binary, not HTML and not a PDF, \
+             so there is nothing to extract",
+            content_type.as_deref().unwrap_or("no content-type"),
+            bytes.len()
+        )));
+    } else {
+        (decode_html_bytes(bytes, header_charset.as_deref()), None)
+    };
+
+    let final_url = if final_url_str != url {
+        Some(final_url_str.to_string())
+    } else {
+        None
+    };
+
+    Ok(FetchResult {
+        url: url.to_string(),
+        final_url,
+        status_code: status,
+        html,
+        content_type,
+        raw_bytes,
+        rendered_with: if is_pdf {
+            Some("pdf".to_string())
+        } else {
+            Some(tier_name.to_string())
+        },
+        elapsed_ms,
+        warning: challenge.map(|c| c.marker().to_string()),
+        render_decision: None,
+        credit_cost: 0,
+        warnings: challenge
+            .map(|c| vec![c.warning_text().to_string()])
+            .unwrap_or_default(),
+        truncated: false,
+        deadline_exceeded: false,
+        captured_responses: Vec::new(),
+        // Neither plain-HTTP tier renders or captures a screenshot.
+        screenshot: None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ── looks_binary ────────────────────────────────────────────────────
+    #[test]
+    fn looks_binary_flags_a_zip_container() {
+        // Opening bytes of any .docx/.xlsx/.pptx.
+        assert!(looks_binary(b"PK\x03\x04\x14\x00\x08\x00\x00\x00", None));
+    }
+
+    #[test]
+    fn looks_binary_passes_html_and_empty_bodies() {
+        assert!(!looks_binary(
+            b"<!doctype html><html><body>hi</body></html>",
+            None
+        ));
+        assert!(!looks_binary(b"", None));
+    }
+
+    #[test]
+    fn looks_binary_respects_a_declared_wide_charset() {
+        // UTF-16LE "hi": NUL-rich, but genuinely text.
+        assert!(!looks_binary(b"h\x00i\x00", Some("utf-16le")));
+        assert!(looks_binary(b"h\x00i\x00", None));
+    }
+
+    #[test]
+    fn looks_binary_accepts_every_utf16_label_decode_html_bytes_accepts() {
+        // The two functions must agree on what counts as UTF-16, or a page one
+        // of them decodes the other rejects as binary. `unicode` in particular
+        // is what classic IIS emits, and a substring test on the label misses
+        // it: the page came back 422 instead of its text.
+        for label in [
+            "utf-16",
+            "UTF-16LE",
+            "utf-16be",
+            "ucs-2",
+            "unicode",
+            "csunicode",
+            "unicodefeff",
+            "unicodefffe",
+            "iso-10646-ucs-2",
+        ] {
+            assert!(
+                encoding_rs::Encoding::for_label(label.as_bytes()).is_some(),
+                "{label} is no longer a charset label, drop it from this test"
+            );
+            assert!(
+                !looks_binary(b"h\x00i\x00", Some(label)),
+                "{label} decodes as UTF-16 but was called binary"
+            );
+        }
+    }
+
+    #[test]
+    fn looks_binary_ignores_a_charset_that_is_not_wide() {
+        // A single-byte or UTF-8 label buys no exemption: those encodings never
+        // carry a NUL, so one means the header is lying about the body.
+        // `utf-32` is in this list on purpose: WHATWG has no UTF-32, so
+        // `for_label` rejects the label and `decode_html_bytes` cannot decode
+        // such a body either. An honest refusal beats handing back mojibake.
+        for label in [
+            "utf-8",
+            "windows-1252",
+            "iso-8859-1",
+            "shift_jis",
+            "utf-32",
+            "not-a-charset",
+        ] {
+            assert!(
+                looks_binary(b"PK\x03\x04\x14\x00", Some(label)),
+                "{label} should not exempt a ZIP container"
+            );
+        }
+    }
+
+    /// Guards every test below that mutates process-wide env vars
+    /// (`CRW_HTTP_TLS_RELAXED_FALLBACK`, `CRW_HTTP_RATELIMIT_PROXY_URL`,
+    /// `HTTP_PROXY`/etc, `CRW_ALLOW_LOOPBACK_FOR_TESTS`). `cargo test` runs
+    /// tests in the same process on multiple threads, so without this two such
+    /// tests can race and read each other's half-set state. Same pattern as
+    /// `crw-core::config::tests::ENV_LOCK`.
+    use crate::TEST_ENV_LOCK as ENV_LOCK;
+
+    fn clear_proxy_env() {
+        for k in [
+            "HTTP_PROXY",
+            "http_proxy",
+            "HTTPS_PROXY",
+            "https_proxy",
+            "ALL_PROXY",
+            "all_proxy",
+        ] {
+            unsafe { std::env::remove_var(k) };
+        }
+    }
+
+    async fn spawn_router(router: axum::Router) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, router).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
 
     #[test]
     fn should_arm_proxy_truth_table() {
@@ -1768,5 +2033,1638 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    // ── A. Predicate/pure function coverage ────────────────────────────
+
+    #[test]
+    fn is_retriable_status_boundaries() {
+        assert!(
+            !is_retriable_status(501),
+            "501 Not Implemented is permanent"
+        );
+        assert!(is_retriable_status(502));
+        assert!(is_retriable_status(503));
+        assert!(is_retriable_status(504));
+        assert!(!is_retriable_status(505), "505 HTTP Version is permanent");
+        assert!(!is_retriable_status(500));
+        assert!(!is_retriable_status(200));
+        assert!(
+            !is_retriable_status(429),
+            "429 has its own proxy arm, not this retry"
+        );
+    }
+
+    #[test]
+    fn is_ratelimit_status_only_429() {
+        assert!(is_ratelimit_status(429));
+        assert!(!is_ratelimit_status(420));
+        assert!(!is_ratelimit_status(430));
+        assert!(!is_ratelimit_status(200));
+        assert!(!is_ratelimit_status(503));
+    }
+
+    #[test]
+    fn should_arm_proxy_more_edge_cases() {
+        assert!(!should_arm_proxy(500, None));
+        assert!(!should_arm_proxy(404, None));
+        assert!(!should_arm_proxy(301, None));
+        assert!(
+            should_arm_proxy(429, Some(ChallengeHeader::AwsWaf)),
+            "429 arms on its own even alongside an unrelated challenge header"
+        );
+    }
+
+    /// A read-phase timeout (origin connected, then stalled) must be retried on
+    /// the SAME egress: a different egress cannot make a slow origin faster.
+    #[tokio::test]
+    async fn is_retriable_error_true_only_for_read_timeout() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                drop(stream);
+            }
+        });
+        let err = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_millis(300))
+            .build()
+            .unwrap()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_timeout() && !err.is_connect());
+        assert!(is_retriable_error(&err), "a read timeout must be retriable");
+    }
+
+    /// A connect-phase timeout is routed to the proxy arm (`is_connection_failure`),
+    /// never to the same-egress retry this predicate guards.
+    #[tokio::test]
+    async fn is_retriable_error_false_for_connect_timeout() {
+        let err = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap()
+            .get("http://192.0.2.1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(err.is_connect() && err.is_timeout());
+        assert!(!is_retriable_error(&err));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn is_retriable_error_false_for_connection_reset() {
+        let url = spawn_resetting_origin();
+        let err = reqwest::Client::new().get(&url).send().await.unwrap_err();
+        assert!(
+            !is_retriable_error(&err),
+            "a reset routes to the proxy arm via is_connection_failure, not here"
+        );
+    }
+
+    /// Guards `is_cert_error` against false positives: a plain connect failure
+    /// (refused or blackholed) must never be misclassified as a TLS cert
+    /// failure, or a broken proxy pool would spuriously trip the relaxed-TLS
+    /// fallback on every host.
+    #[tokio::test]
+    async fn is_cert_error_false_for_plain_connection_errors() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(
+            !is_cert_error(&err),
+            "a refused connection is not a cert error"
+        );
+
+        let err2 = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_millis(200))
+            .build()
+            .unwrap()
+            .get("http://192.0.2.1/")
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!is_cert_error(&err2), "a blackhole is not a cert error");
+    }
+
+    // ── B. challenge_header additional edge cases ───────────────────────
+
+    #[test]
+    fn challenge_header_name_is_case_insensitive() {
+        use ChallengeHeader::CloudflareMitigated;
+        assert_eq!(
+            challenge_header(&header_map(&[("Cf-Mitigated", "challenge")])),
+            Some(CloudflareMitigated),
+            "reqwest's HeaderMap normalizes header names case-insensitively"
+        );
+    }
+
+    #[test]
+    fn challenge_header_cloudflare_checked_before_waf_when_both_present() {
+        use ChallengeHeader::CloudflareMitigated;
+        assert_eq!(
+            challenge_header(&header_map(&[
+                ("cf-mitigated", "challenge"),
+                ("x-amzn-waf-action", "captcha"),
+            ])),
+            Some(CloudflareMitigated),
+            "cf-mitigated is checked first when both headers are present"
+        );
+    }
+
+    #[test]
+    fn challenge_header_waf_wins_when_cf_header_present_but_invalid() {
+        use ChallengeHeader::AwsWaf;
+        assert_eq!(
+            challenge_header(&header_map(&[
+                ("cf-mitigated", "monitor"),
+                ("x-amzn-waf-action", "captcha"),
+            ])),
+            Some(AwsWaf),
+            "an invalid cf-mitigated value must fall through to the WAF check"
+        );
+    }
+
+    #[test]
+    fn challenge_header_empty_value_is_none() {
+        assert_eq!(challenge_header(&header_map(&[("cf-mitigated", "")])), None);
+    }
+
+    #[test]
+    fn challenge_header_whitespace_only_value_is_none() {
+        assert_eq!(
+            challenge_header(&header_map(&[("x-amzn-waf-action", "   ")])),
+            None
+        );
+    }
+
+    #[test]
+    fn challenge_header_value_with_surrounding_whitespace_still_arms() {
+        use ChallengeHeader::CloudflareMitigated;
+        assert_eq!(
+            challenge_header(&header_map(&[("cf-mitigated", " challenge ")])),
+            Some(CloudflareMitigated),
+            "the detector predicates trim() the value themselves"
+        );
+    }
+
+    #[test]
+    fn challenge_header_invalid_utf8_value_is_none() {
+        let mut h = reqwest::header::HeaderMap::new();
+        h.insert(
+            reqwest::header::HeaderName::from_static("cf-mitigated"),
+            reqwest::header::HeaderValue::from_bytes(&[0x63, 0x68, 0xFF, 0x6c]).unwrap(),
+        );
+        assert_eq!(
+            challenge_header(&h),
+            None,
+            "a non-UTF-8 header value must not panic and must not match"
+        );
+    }
+
+    // ── C. ChallengeHeader enum ──────────────────────────────────────────
+
+    #[test]
+    fn challenge_header_marker_values() {
+        assert_eq!(
+            ChallengeHeader::CloudflareMitigated.marker(),
+            "cloudflare_mitigated"
+        );
+        assert_eq!(ChallengeHeader::AwsWaf.marker(), "waf_challenge");
+    }
+
+    #[test]
+    fn challenge_header_variant_equality_and_copy() {
+        let a = ChallengeHeader::CloudflareMitigated;
+        let b = a; // Copy, not a move
+        assert_eq!(a, b);
+        assert_ne!(
+            ChallengeHeader::CloudflareMitigated,
+            ChallengeHeader::AwsWaf
+        );
+    }
+
+    // ── D. charset_from_content_type ────────────────────────────────────
+
+    #[test]
+    fn charset_from_content_type_single_quotes() {
+        assert_eq!(
+            charset_from_content_type("text/html;charset='utf-8'").as_deref(),
+            Some("utf-8")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_whitespace_around_equals() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset = 'ISO-8859-1' ").as_deref(),
+            Some("ISO-8859-1")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_uppercase_keyword() {
+        assert_eq!(
+            charset_from_content_type("text/html; CHARSET=utf-8").as_deref(),
+            Some("utf-8"),
+            "the keyword lookup is lowercased before matching"
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_preserves_label_case() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset=UTF-8").as_deref(),
+            Some("UTF-8"),
+            "the label itself is sliced from the ORIGINAL string, not the lowercased copy"
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_empty_value_returns_none() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset=").as_deref(),
+            None
+        );
+        assert_eq!(
+            charset_from_content_type("text/html; charset=;").as_deref(),
+            None
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_missing_equals_returns_none() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset").as_deref(),
+            None
+        );
+    }
+
+    /// BUG: the lookup is `str::find("charset")`, an unanchored substring
+    /// search — it matches "charset" as a SUFFIX of an unrelated param name
+    /// (e.g. a custom `x-ischarset` param), and then parses whatever follows
+    /// THAT occurrence as if it were the real charset value. Real-world
+    /// Content-Type headers are unlikely to carry such a param, so this is
+    /// low severity, but it is a real latent misparse, not intended
+    /// behaviour. Documented here rather than fixed (tests-only change).
+    #[test]
+    fn charset_from_content_type_substring_match_is_a_known_quirk() {
+        assert_eq!(
+            charset_from_content_type("text/html; x-ischarset=foo; charset=windows-1251")
+                .as_deref(),
+            Some("foo"),
+            "BUG: matches \"charset\" inside \"x-ischarset\" and returns the wrong value"
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_multiple_params_charset_not_first() {
+        assert_eq!(
+            charset_from_content_type("text/html; boundary=xyz; charset=koi8-r").as_deref(),
+            Some("koi8-r")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_numeric_label() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset=1252").as_deref(),
+            Some("1252")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_colon_allowed_in_label() {
+        // The allowed-char set explicitly includes ':' (some IANA labels use it).
+        assert_eq!(
+            charset_from_content_type("text/html; charset=x-user:defined").as_deref(),
+            Some("x-user:defined")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_trailing_whitespace_before_semicolon() {
+        assert_eq!(
+            charset_from_content_type("text/html; charset=utf-8 ; boundary=x").as_deref(),
+            Some("utf-8")
+        );
+    }
+
+    #[test]
+    fn charset_from_content_type_missing_closing_quote_does_not_panic() {
+        // Malformed: an opening quote with no matching close. Must not panic;
+        // the scan just runs to the end of the allowed-char set.
+        assert_eq!(
+            charset_from_content_type("text/html; charset=\"utf-8").as_deref(),
+            Some("utf-8")
+        );
+    }
+
+    // ── E. sniff_meta_charset ────────────────────────────────────────────
+
+    #[test]
+    fn sniff_meta_charset_finds_basic_declaration() {
+        assert_eq!(
+            sniff_meta_charset(b"<html><head><meta charset=\"utf-8\"></head></html>").as_deref(),
+            Some("utf-8")
+        );
+    }
+
+    #[test]
+    fn sniff_meta_charset_http_equiv_variant() {
+        let bytes =
+            br#"<meta http-equiv="Content-Type" content="text/html; charset=windows-1251">"#;
+        assert_eq!(sniff_meta_charset(bytes).as_deref(), Some("windows-1251"));
+    }
+
+    #[test]
+    fn sniff_meta_charset_case_insensitive_keyword() {
+        assert_eq!(
+            sniff_meta_charset(b"<META CHARSET=UTF-8>").as_deref(),
+            Some("utf-8"),
+            "the whole head is lowercased before scanning, so the label comes back lowercase too"
+        );
+    }
+
+    #[test]
+    fn sniff_meta_charset_none_when_absent() {
+        assert_eq!(
+            sniff_meta_charset(b"<html><body>hello</body></html>").as_deref(),
+            None
+        );
+        assert_eq!(sniff_meta_charset(b"").as_deref(), None);
+    }
+
+    #[test]
+    fn sniff_meta_charset_ignores_declaration_past_2kb_window() {
+        let mut bytes = vec![b' '; 2100];
+        bytes.extend_from_slice(b"<meta charset=windows-1254>");
+        assert_eq!(
+            sniff_meta_charset(&bytes),
+            None,
+            "only the first ~2KB is scanned"
+        );
+    }
+
+    #[test]
+    fn sniff_meta_charset_handles_short_buffer_without_panic() {
+        assert_eq!(sniff_meta_charset(b"hi").as_deref(), None);
+        assert_eq!(sniff_meta_charset(b"").as_deref(), None);
+    }
+
+    #[test]
+    fn sniff_meta_charset_handles_invalid_utf8_prefix_without_panic() {
+        let mut bytes = vec![0xFF, 0xFE, 0x00, 0x01];
+        bytes.extend_from_slice(b"<meta charset=utf-8>");
+        assert_eq!(sniff_meta_charset(&bytes).as_deref(), Some("utf-8"));
+    }
+
+    #[test]
+    fn sniff_meta_charset_quoted_double_quotes() {
+        assert_eq!(
+            sniff_meta_charset(br#"<meta charset="big5">"#).as_deref(),
+            Some("big5")
+        );
+    }
+
+    // ── F. decode_html_bytes ─────────────────────────────────────────────
+
+    #[test]
+    fn decode_html_bytes_invalid_utf8_no_hints_uses_lossy_replacement() {
+        let bytes = b"plain \xFF\xFE broken";
+        let out = decode_html_bytes(bytes, None);
+        assert!(out.contains('\u{FFFD}'), "got: {out}");
+        assert!(out.starts_with("plain "));
+    }
+
+    #[test]
+    fn decode_html_bytes_empty_input() {
+        assert_eq!(decode_html_bytes(b"", None), "");
+        assert_eq!(decode_html_bytes(b"", Some("utf-8")), "");
+    }
+
+    #[test]
+    fn decode_html_bytes_unknown_header_and_unknown_meta_falls_back_to_lossy() {
+        let bytes = b"<meta charset=totally-bogus-label><p>\xFF</p>";
+        let out = decode_html_bytes(bytes, Some("also-bogus"));
+        assert!(out.contains('\u{FFFD}'), "got: {out}");
+        assert!(out.contains("<p>"));
+    }
+
+    #[test]
+    fn decode_html_bytes_header_wins_over_conflicting_meta() {
+        // Header says Latin-1 (é = 0xE9), meta claims UTF-8. Header must win.
+        let bytes = b"<meta charset=utf-8><p>caf\xE9</p>";
+        let out = decode_html_bytes(bytes, Some("iso-8859-1"));
+        assert!(out.contains("café"), "got: {out}");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn decode_html_bytes_long_unicode_roundtrip() {
+        let text = "café ".repeat(5000) + "the end";
+        let out = decode_html_bytes(text.as_bytes(), Some("utf-8"));
+        assert_eq!(out, text);
+    }
+
+    #[test]
+    fn decode_html_bytes_emoji_roundtrip() {
+        let text = "hello \u{1F600}\u{1F4A9} world";
+        assert_eq!(decode_html_bytes(text.as_bytes(), None), text);
+        assert_eq!(decode_html_bytes(text.as_bytes(), Some("utf-8")), text);
+    }
+
+    #[test]
+    fn decode_html_bytes_windows1252_smart_quotes() {
+        // Windows-1252 curly double-quotes: 0x93 = “, 0x94 = ”.
+        let bytes = b"say \x93hi\x94";
+        let out = decode_html_bytes(bytes, Some("windows-1252"));
+        assert_eq!(out, "say \u{201C}hi\u{201D}");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn decode_html_bytes_meta_declared_with_single_quotes() {
+        let bytes = b"<meta charset='windows-1254'><p>i\xE7in</p>";
+        let out = decode_html_bytes(bytes, None);
+        assert!(out.contains("için"), "got: {out}");
+        assert!(!out.contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn decode_html_bytes_embedded_null_bytes_do_not_panic() {
+        let bytes = b"before\x00after";
+        let out = decode_html_bytes(bytes, Some("utf-8"));
+        assert!(out.contains("before"));
+        assert!(out.contains("after"));
+    }
+
+    // ── G. env/config predicates ─────────────────────────────────────────
+
+    #[test]
+    fn tls_relaxed_fallback_enabled_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        for (val, want) in [
+            ("true", true),
+            ("TRUE", true),
+            ("1", true),
+            ("yes", true),
+            ("YES", true),
+            (" 1 ", true),
+            ("false", false),
+            ("0", false),
+            ("no", false),
+            ("garbage", false),
+            ("", false),
+        ] {
+            unsafe { std::env::set_var("CRW_HTTP_TLS_RELAXED_FALLBACK", val) };
+            assert_eq!(tls_relaxed_fallback_enabled(), want, "val={val:?}");
+        }
+        unsafe { std::env::remove_var("CRW_HTTP_TLS_RELAXED_FALLBACK") };
+        assert!(
+            !tls_relaxed_fallback_enabled(),
+            "unset must default to false"
+        );
+    }
+
+    #[test]
+    fn relaxed_client_built_only_when_env_flag_enabled() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_HTTP_TLS_RELAXED_FALLBACK") };
+        let f = HttpFetcher::new("ua", None, false);
+        assert!(f.relaxed_client.is_none());
+
+        unsafe { std::env::set_var("CRW_HTTP_TLS_RELAXED_FALLBACK", "1") };
+        let f2 = HttpFetcher::new("ua", None, false);
+        unsafe { std::env::remove_var("CRW_HTTP_TLS_RELAXED_FALLBACK") };
+        assert!(f2.relaxed_client.is_some());
+    }
+
+    #[test]
+    fn relaxed_client_wired_through_with_proxy_constructor() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_HTTP_TLS_RELAXED_FALLBACK", "1") };
+        let f = HttpFetcher::with_proxy(
+            "ua",
+            "http://gw.example.com:823",
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("CRW_HTTP_TLS_RELAXED_FALLBACK") };
+        assert!(f.relaxed_client.is_some());
+    }
+
+    #[test]
+    fn ratelimit_proxy_url_trims_and_empties_to_none() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        assert_eq!(ratelimit_proxy_url(), None);
+
+        unsafe { std::env::set_var("CRW_HTTP_RATELIMIT_PROXY_URL", "   ") };
+        assert_eq!(
+            ratelimit_proxy_url(),
+            None,
+            "whitespace-only must count as unset"
+        );
+
+        unsafe { std::env::set_var("CRW_HTTP_RATELIMIT_PROXY_URL", "  http://gw:823  ") };
+        assert_eq!(ratelimit_proxy_url().as_deref(), Some("http://gw:823"));
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+    }
+
+    #[test]
+    fn has_ratelimit_proxy_false_when_url_malformed() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_HTTP_RATELIMIT_PROXY_URL", "not a url") };
+        let f = HttpFetcher::new("ua", None, false);
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        assert!(
+            !f.has_ratelimit_proxy(),
+            "a typo'd proxy URL must not silently claim a working recovery egress"
+        );
+    }
+
+    #[test]
+    fn has_ratelimit_proxy_true_when_url_valid() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_HTTP_RATELIMIT_PROXY_URL", "http://gw.example.com:823") };
+        let f = HttpFetcher::new("ua", None, false);
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        assert!(f.has_ratelimit_proxy());
+    }
+
+    #[test]
+    fn has_ratelimit_proxy_wired_through_with_proxy_constructor() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_HTTP_RATELIMIT_PROXY_URL", "http://gw.example.com:823") };
+        let f = HttpFetcher::with_proxy(
+            "ua",
+            "http://static-proxy.example.com:1",
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        assert!(f.has_ratelimit_proxy());
+    }
+
+    #[test]
+    fn env_proxy_configured_truth_table() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_proxy_env();
+        assert!(!env_proxy_configured());
+
+        unsafe { std::env::set_var("HTTP_PROXY", "http://x:1") };
+        assert!(env_proxy_configured());
+        clear_proxy_env();
+
+        unsafe { std::env::set_var("https_proxy", "  ") };
+        assert!(
+            !env_proxy_configured(),
+            "whitespace-only must count as unset"
+        );
+        clear_proxy_env();
+
+        unsafe { std::env::set_var("all_proxy", "socks5://x:1") };
+        assert!(env_proxy_configured());
+        clear_proxy_env();
+    }
+
+    #[test]
+    fn has_static_proxy_true_when_proxy_arg_given_regardless_of_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_proxy_env();
+        let f = HttpFetcher::new("ua", Some("http://user:pass@host:1"), false);
+        assert!(f.has_static_proxy);
+    }
+
+    #[test]
+    fn has_static_proxy_true_when_env_proxy_set_without_explicit_arg() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_proxy_env();
+        unsafe { std::env::set_var("HTTP_PROXY", "http://x:1") };
+        let f = HttpFetcher::new("ua", None, false);
+        clear_proxy_env();
+        assert!(f.has_static_proxy);
+    }
+
+    #[test]
+    fn has_static_proxy_false_with_no_proxy_and_no_env() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_proxy_env();
+        let f = HttpFetcher::new("ua", None, false);
+        assert!(!f.has_static_proxy);
+    }
+
+    #[test]
+    fn with_proxy_always_sets_has_static_proxy_true() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_proxy_env();
+        let f = HttpFetcher::with_proxy(
+            "ua",
+            "http://gw.example.com:823",
+            false,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(f.has_static_proxy);
+    }
+
+    // ── H. build_client / constructors ──────────────────────────────────
+
+    #[test]
+    fn build_client_ok_with_no_proxy() {
+        assert!(build_client("ua", None, std::time::Duration::from_secs(5), false).is_ok());
+    }
+
+    #[test]
+    fn build_client_ok_with_relaxed_tls() {
+        assert!(build_client("ua", None, std::time::Duration::from_secs(5), true).is_ok());
+    }
+
+    #[test]
+    fn build_client_ok_with_valid_proxy_and_credentials() {
+        assert!(
+            build_client(
+                "ua",
+                Some("http://user:pass@gw.example.com:823"),
+                std::time::Duration::from_secs(5),
+                false,
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn build_client_err_on_malformed_proxy_url() {
+        let err = build_client(
+            "ua",
+            Some("not a url"),
+            std::time::Duration::from_secs(5),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, CrwError::ConfigError(ref msg) if msg.contains("invalid proxy URL")),
+            "got {err:?}"
+        );
+    }
+
+    #[test]
+    fn build_client_err_on_empty_proxy_url() {
+        let err =
+            build_client("ua", Some(""), std::time::Duration::from_secs(5), false).unwrap_err();
+        assert!(matches!(err, CrwError::ConfigError(_)));
+    }
+
+    /// `with_timeout` is the INFALLIBLE constructor (see its docs): a bad
+    /// user-agent header value must not panic, and must fall back to a
+    /// default client rather than propagating the build error.
+    #[test]
+    fn with_timeout_falls_back_to_default_client_on_invalid_user_agent() {
+        let f =
+            HttpFetcher::with_timeout("bad\nua", None, false, std::time::Duration::from_secs(5));
+        assert!(!f.has_static_proxy);
+    }
+
+    /// `with_proxy` is the STRICT, fail-closed constructor: the same invalid
+    /// user-agent must surface as a hard error instead.
+    #[test]
+    fn with_proxy_is_fail_closed_on_invalid_user_agent_too() {
+        // `unwrap_err()` needs `T: Debug` (HttpFetcher isn't), so match instead.
+        match HttpFetcher::with_proxy(
+            "bad\nua",
+            "http://gw.example.com:823",
+            false,
+            std::time::Duration::from_secs(5),
+        ) {
+            Err(err) => assert!(matches!(err, CrwError::ConfigError(_))),
+            Ok(_) => panic!("an invalid user-agent must be a hard error via with_proxy"),
+        }
+    }
+
+    // ── I. trait impl metadata ───────────────────────────────────────────
+
+    #[tokio::test]
+    async fn trait_impl_reports_http_metadata() {
+        let f = HttpFetcher::new("ua", None, false);
+        assert_eq!(f.name(), "http");
+        assert!(!f.supports_js());
+        assert!(f.is_available().await);
+    }
+
+    // ── J. UA / headers (pure) ───────────────────────────────────────────
+
+    /// Historical bug: a stale Chrome UA in the stealth pool triggered
+    /// "browser outdated" rejections on real sites (fixed v0.18.0 -> v0.18.3).
+    /// The sec-ch-ua client hint is kept in sync with `BUILTIN_UA_POOL` by
+    /// hand (see the doc comment on the const); guard it stays a modern major
+    /// version so a future edit does not silently reintroduce that class.
+    #[test]
+    fn stealth_sec_ch_ua_reports_a_modern_chrome_version() {
+        let major: u32 = STEALTH_SEC_CH_UA
+            .split("Chrome\";v=\"")
+            .nth(1)
+            .and_then(|rest| rest.split('"').next())
+            .expect("sec-ch-ua must carry a Chrome version")
+            .parse()
+            .expect("Chrome version must be numeric");
+        assert!(
+            major >= 100,
+            "sec-ch-ua Chrome version {major} looks stale/ancient"
+        );
+    }
+
+    #[test]
+    fn stealth_accept_header_includes_html_mime_types() {
+        assert!(STEALTH_ACCEPT.contains("text/html"));
+        assert!(
+            STEALTH_ACCEPT.starts_with("text/html"),
+            "text/html must be the most-preferred type"
+        );
+    }
+
+    // ── K. UA / headers (network) ────────────────────────────────────────
+
+    async fn echo_headers_handler(
+        headers: axum::http::HeaderMap,
+    ) -> impl axum::response::IntoResponse {
+        let mut out = String::new();
+        for (name, value) in headers.iter() {
+            out.push_str(name.as_str());
+            out.push_str(": ");
+            out.push_str(value.to_str().unwrap_or("<non-utf8>"));
+            out.push('\n');
+        }
+        (
+            axum::http::StatusCode::OK,
+            [(
+                axum::http::header::CONTENT_TYPE,
+                "text/plain; charset=utf-8",
+            )],
+            out,
+        )
+    }
+
+    #[tokio::test]
+    async fn stealth_headers_are_injected_when_enabled() {
+        let base = spawn_router(
+            axum::Router::new().route("/echo", axum::routing::get(echo_headers_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test-ua/1.0", None, true);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/echo"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        let body = res.html.to_lowercase();
+        assert!(body.contains("user-agent: crw-test-ua/1.0"), "got: {body}");
+        assert!(res.html.contains(STEALTH_ACCEPT));
+        assert!(res.html.contains(STEALTH_SEC_CH_UA));
+        assert!(body.contains("sec-fetch-dest: document"));
+        assert!(body.contains("upgrade-insecure-requests: 1"));
+    }
+
+    #[tokio::test]
+    async fn stealth_headers_absent_when_disabled() {
+        let base = spawn_router(
+            axum::Router::new().route("/echo", axum::routing::get(echo_headers_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test-ua/1.0", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/echo"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        let body = res.html.to_lowercase();
+        assert!(!body.contains("sec-fetch-dest"));
+        assert!(!res.html.contains(STEALTH_SEC_CH_UA));
+    }
+
+    #[tokio::test]
+    async fn caller_headers_are_forwarded_and_can_add_new_headers() {
+        let base = spawn_router(
+            axum::Router::new().route("/echo", axum::routing::get(echo_headers_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let mut headers = HashMap::new();
+        headers.insert("X-Custom-Test".to_string(), "hello-world".to_string());
+        let res = fetcher
+            .fetch(
+                &format!("{base}/echo"),
+                &headers,
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert!(
+            res.html
+                .to_lowercase()
+                .contains("x-custom-test: hello-world"),
+            "got: {}",
+            res.html
+        );
+    }
+
+    // ── L. redirects (network) ───────────────────────────────────────────
+
+    async fn redirect_target_handler() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<html><body>redirect target reached</body></html>",
+        )
+    }
+
+    async fn redirect_once_handler() -> impl axum::response::IntoResponse {
+        axum::response::Redirect::to("/target")
+    }
+
+    async fn redirect_loop_handler() -> impl axum::response::IntoResponse {
+        axum::response::Redirect::to("/loop")
+    }
+
+    async fn clean_200_handler() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")],
+            "<html><body>clean page</body></html>",
+        )
+    }
+
+    fn redirect_router() -> axum::Router {
+        axum::Router::new()
+            .route("/redirect-once", axum::routing::get(redirect_once_handler))
+            .route("/target", axum::routing::get(redirect_target_handler))
+            .route("/loop", axum::routing::get(redirect_loop_handler))
+            .route("/clean", axum::routing::get(clean_200_handler))
+    }
+
+    /// By default (no `CRW_ALLOW_LOOPBACK_FOR_TESTS` escape hatch), a redirect
+    /// to a loopback host is blocked by `safe_redirect_policy` even when the
+    /// origin itself is also loopback — the SSRF check runs on every redirect
+    /// hop, not just the caller-supplied URL.
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: the guard serialises these
+    // tests against each other while they mutate a process-wide env var.
+    #[allow(clippy::await_holding_lock)]
+    async fn redirect_is_blocked_by_default_ssrf_policy() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_ALLOW_LOOPBACK_FOR_TESTS") };
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let err = fetcher
+            .fetch(
+                &format!("{base}/redirect-once"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .expect_err("a redirect to a loopback host must be blocked by default");
+        assert!(matches!(err, CrwError::HttpError(_)), "got {err:?}");
+    }
+
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: the guard serialises these
+    // tests against each other while they mutate a process-wide env var.
+    #[allow(clippy::await_holding_lock)]
+    async fn redirect_follows_when_ssrf_escape_hatch_enabled() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_ALLOW_LOOPBACK_FOR_TESTS", "1") };
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/redirect-once"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await;
+        unsafe { std::env::remove_var("CRW_ALLOW_LOOPBACK_FOR_TESTS") };
+        let res = res.expect("redirect must be followed once the escape hatch is set");
+        assert_eq!(res.status_code, 200);
+        assert!(
+            res.html.contains("redirect target reached"),
+            "got: {}",
+            res.html
+        );
+        assert!(
+            res.final_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with("/target")),
+            "got final_url={:?}",
+            res.final_url
+        );
+    }
+
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: the guard serialises these
+    // tests against each other while they mutate a process-wide env var.
+    #[allow(clippy::await_holding_lock)]
+    async fn redirect_loop_exceeds_max_hops() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::set_var("CRW_ALLOW_LOOPBACK_FOR_TESTS", "1") };
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/loop"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await;
+        unsafe { std::env::remove_var("CRW_ALLOW_LOOPBACK_FOR_TESTS") };
+        assert!(
+            res.is_err(),
+            "an infinite redirect loop must not hang or succeed"
+        );
+    }
+
+    #[tokio::test]
+    async fn final_url_is_none_when_no_redirect_occurred() {
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/clean"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.final_url, None);
+    }
+
+    // ── M. content-length / body size ───────────────────────────────────
+
+    /// The cap must be enforced while streaming, not measured afterwards.
+    ///
+    /// A chunked response carries no `Content-Length`, so the header pre-check
+    /// at the call site is skipped entirely and the body used to land in one
+    /// buffering call. Note the assertion cannot be on the error: the post-hoc
+    /// check in `build_http_fetch_result` already produced `Response too large`
+    /// either way, so only the memory was ever wrong. Driving
+    /// `read_body_capped` with a small cap makes the boundary itself testable.
+    #[tokio::test]
+    async fn read_body_capped_rejects_a_chunked_body_over_the_cap() {
+        // Two 1 KiB chunks, no Content-Length.
+        let body = format!(
+            "400\r\n{}\r\n400\r\n{}\r\n0\r\n\r\n",
+            "a".repeat(1024),
+            "b".repeat(1024)
+        );
+        let url = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            body.into_bytes(),
+        );
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(
+            resp.content_length(),
+            None,
+            "a chunked response must carry no Content-Length, or this test is not testing the gap"
+        );
+        let err = read_body_capped(resp, 1500)
+            .await
+            .expect_err("2048 bytes past a 1500-byte cap must be rejected");
+        assert!(
+            matches!(err, CrwError::HttpError(ref m) if m.contains("too large")),
+            "got {err:?}"
+        );
+    }
+
+    /// Exactly the cap is accepted; one byte over is not.
+    ///
+    /// Pins the boundary against `build_http_fetch_result`'s own
+    /// `len > MAX_RESPONSE_BYTES`, so the two cannot drift into disagreeing
+    /// about whether a body of exactly the cap is legal.
+    #[tokio::test]
+    async fn read_body_capped_boundary_is_inclusive() {
+        for (len, cap, want_ok) in [(100usize, 100usize, true), (101, 100, false)] {
+            let url = serve_raw(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                format!("{len:x}\r\n{}\r\n0\r\n\r\n", "a".repeat(len)).into_bytes(),
+            );
+            let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+            let got = read_body_capped(resp, cap).await;
+            assert_eq!(got.is_ok(), want_ok, "len={len} cap={cap} got {got:?}");
+            if want_ok {
+                assert_eq!(got.unwrap().len(), len);
+            }
+        }
+    }
+
+    /// The cap is measured AFTER decompression.
+    ///
+    /// This is the case the header check can never catch and the one the whole
+    /// change exists for: tower-http's decompression body reports no size hint,
+    /// so `content_length()` is `None`. There is no compressed-size bound to
+    /// scale up, there is no number at all. 1 MiB of zeros gzips to about a
+    /// kilobyte, so a cap applied to wire bytes would wave this through.
+    #[tokio::test]
+    async fn read_body_capped_measures_decompressed_bytes() {
+        use flate2::{Compression, write::GzEncoder};
+        use std::io::Write;
+
+        let plain = vec![b'a'; 1024 * 1024];
+        let mut enc = GzEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&plain).unwrap();
+        let gz = enc.finish().unwrap();
+        assert!(
+            gz.len() < 64 * 1024,
+            "fixture must be much smaller on the wire than decompressed: {} bytes",
+            gz.len()
+        );
+
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            gz.len()
+        );
+        let url = serve_raw(head, gz);
+
+        // The default client has gzip decoding on, like the renderer's.
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert_eq!(
+            resp.content_length(),
+            None,
+            "a decompressing body must report no size hint, or the premise is wrong"
+        );
+        let err = read_body_capped(resp, 128 * 1024)
+            .await
+            .expect_err("1 MiB decompressed past a 128 KiB cap must be rejected");
+        assert!(
+            matches!(err, CrwError::HttpError(ref m) if m.contains("too large")),
+            "got {err:?}"
+        );
+    }
+
+    /// A chunked body under the cap is reassembled whole, across chunks.
+    #[tokio::test]
+    async fn read_body_capped_reassembles_a_chunked_body() {
+        let a = "<html><body>chunked ";
+        let b = "ok</body></html>";
+        let url = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            format!("{:x}\r\n{a}\r\n{:x}\r\n{b}\r\n0\r\n\r\n", a.len(), b.len()).into_bytes(),
+        );
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        let body = read_body_capped(resp, 1024).await.unwrap();
+        assert_eq!(String::from_utf8(body).unwrap(), format!("{a}{b}"));
+    }
+
+    /// An empty body is not an error and does not trip the cap, even at zero.
+    #[tokio::test]
+    async fn read_body_capped_accepts_an_empty_body() {
+        let url = serve_raw(
+            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            Vec::new(),
+        );
+        let resp = reqwest::Client::new().get(&url).send().await.unwrap();
+        assert!(read_body_capped(resp, 0).await.unwrap().is_empty());
+    }
+
+    /// A raw response whose declared Content-Length exceeds MAX_RESPONSE_BYTES
+    /// must be rejected from the HEADER alone, before any body bytes are
+    /// read — the server sends no body at all, so a bug that instead tried
+    /// to download it would hang rather than error fast.
+    #[tokio::test]
+    async fn content_length_over_limit_is_rejected_before_download() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let huge = MAX_RESPONSE_BYTES + 1;
+            let _ = stream.write_all(
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {huge}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            );
+        });
+        let url = format!("http://{addr}/");
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let started = std::time::Instant::now();
+        let err = fetcher
+            .fetch(
+                &url,
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .expect_err("an oversized declared Content-Length must be rejected");
+        assert!(
+            matches!(err, CrwError::HttpError(ref msg) if msg.contains("too large")),
+            "got {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "must reject from the header alone, not wait to download; took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn content_length_matching_small_body_is_accepted() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                const BODY: &str = "<html><body>tiny</body></html>";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                        BODY.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        let url = format!("http://{addr}/");
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &url,
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .expect("a normal small response must not be rejected");
+        assert_eq!(res.status_code, 200);
+        assert!(res.html.contains("tiny"));
+    }
+
+    // ── N. content-type dispatch (network) ──────────────────────────────
+
+    async fn pdf_handler() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::OK,
+            [(axum::http::header::CONTENT_TYPE, "application/pdf")],
+            b"%PDF-1.4 fake pdf payload".to_vec(),
+        )
+    }
+
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: the fetcher build below reads
+    // CRW_HTTP_RATELIMIT_PROXY_URL, which sibling tests flip under the lock.
+    #[allow(clippy::await_holding_lock)]
+    async fn pdf_content_type_populates_raw_bytes_not_html() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        let base =
+            spawn_router(axum::Router::new().route("/doc.pdf", axum::routing::get(pdf_handler)))
+                .await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/doc.pdf"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.html, "");
+        assert_eq!(
+            res.raw_bytes.as_deref(),
+            Some(&b"%PDF-1.4 fake pdf payload"[..])
+        );
+        assert_eq!(res.rendered_with.as_deref(), Some("pdf"));
+        assert_eq!(res.content_type.as_deref(), Some("application/pdf"));
+    }
+
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: see the pdf test above.
+    #[allow(clippy::await_holding_lock)]
+    async fn non_pdf_content_type_sets_rendered_with_http() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/clean"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.rendered_with.as_deref(), Some("http"));
+        assert!(res.raw_bytes.is_none());
+    }
+
+    /// `content_type` is lowercased before the PDF check, so an uppercase
+    /// (or mixed-case) `Content-Type` header must still dispatch to the PDF
+    /// path rather than being decoded as HTML.
+    #[tokio::test]
+    // Holds ENV_LOCK across awaits on purpose: see the pdf test above.
+    #[allow(clippy::await_holding_lock)]
+    async fn is_pdf_check_is_case_insensitive() {
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        unsafe { std::env::remove_var("CRW_HTTP_RATELIMIT_PROXY_URL") };
+        async fn uppercase_pdf_handler() -> impl axum::response::IntoResponse {
+            (
+                axum::http::StatusCode::OK,
+                [(axum::http::header::CONTENT_TYPE, "APPLICATION/PDF")],
+                b"%PDF-1.4 upper".to_vec(),
+            )
+        }
+        let base = spawn_router(
+            axum::Router::new().route("/doc.pdf", axum::routing::get(uppercase_pdf_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/doc.pdf"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.html, "");
+        assert_eq!(res.raw_bytes.as_deref(), Some(&b"%PDF-1.4 upper"[..]));
+        assert_eq!(res.rendered_with.as_deref(), Some("pdf"));
+    }
+
+    // ── O. challenge warning end-to-end (network) ───────────────────────
+
+    async fn cf_challenge_as_200_handler() -> impl axum::response::IntoResponse {
+        (
+            axum::http::StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                (
+                    axum::http::HeaderName::from_static("cf-mitigated"),
+                    "challenge",
+                ),
+            ],
+            "<html><body>are you human?</body></html>",
+        )
+    }
+
+    #[tokio::test]
+    async fn challenge_header_on_final_response_populates_warning_fields() {
+        let base = spawn_router(
+            axum::Router::new().route("/wall", axum::routing::get(cf_challenge_as_200_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/wall"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.warning.as_deref(), Some("cloudflare_mitigated"));
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("Cloudflare"));
+    }
+
+    #[tokio::test]
+    async fn clean_response_has_no_warning() {
+        let base = spawn_router(redirect_router()).await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/clean"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.warning, None);
+        assert!(res.warnings.is_empty());
+    }
+
+    /// The AWS-WAF shape end-to-end: a 202 with an empty body still carries a
+    /// distinct warning marker and customer-visible text naming AWS, never
+    /// the Cloudflare one.
+    #[tokio::test]
+    async fn aws_waf_challenge_on_final_response_populates_distinct_warning() {
+        async fn aws_waf_202_handler() -> impl axum::response::IntoResponse {
+            (
+                axum::http::StatusCode::ACCEPTED,
+                [(
+                    axum::http::HeaderName::from_static("x-amzn-waf-action"),
+                    "challenge",
+                )],
+                "",
+            )
+        }
+        let base = spawn_router(
+            axum::Router::new().route("/wall", axum::routing::get(aws_waf_202_handler)),
+        )
+        .await;
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let res = fetcher
+            .fetch(
+                &format!("{base}/wall"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(5_000),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status_code, 202);
+        assert_eq!(res.warning.as_deref(), Some("waf_challenge"));
+        assert_eq!(res.warnings.len(), 1);
+        assert!(res.warnings[0].contains("AWS WAF"));
+        assert!(!res.warnings[0].contains("Cloudflare"));
+    }
+
+    // ── P. deadline ──────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn deadline_already_expired_returns_error_without_network_attempt() {
+        // Port nothing listens on: if the code somehow attempted the network
+        // instead of failing fast on the expired deadline, this would still
+        // error, but for the wrong reason and slower — the fast-path check is
+        // what this test pins.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let fetcher = HttpFetcher::new("crw-test", None, false);
+        let started = std::time::Instant::now();
+        let err = fetcher
+            .fetch(
+                &format!("http://{addr}/"),
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(0),
+            )
+            .await
+            .expect_err("an already-expired deadline must error immediately");
+        assert!(matches!(err, CrwError::HttpError(ref msg) if msg.contains("deadline expired")));
+        assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    }
+
+    /// `with_timeout`'s custom `request_timeout` parameter must actually be
+    /// wired into the built client — a short custom timeout must fire even
+    /// when the caller's `Deadline` budget is generous, proving the two are
+    /// independent bounds.
+    #[tokio::test]
+    async fn with_timeout_custom_request_timeout_is_enforced_by_the_client() {
+        async fn slow_handler() -> impl axum::response::IntoResponse {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            (axum::http::StatusCode::OK, "<html>too late</html>")
+        }
+        let base =
+            spawn_router(axum::Router::new().route("/slow", axum::routing::get(slow_handler)))
+                .await;
+        let fetcher = HttpFetcher::with_timeout(
+            "crw-test",
+            None,
+            false,
+            std::time::Duration::from_millis(250),
+        );
+        let started = std::time::Instant::now();
+        let err = fetcher
+            .fetch(
+                &format!("{base}/slow"),
+                &HashMap::new(),
+                None,
+                // A generous 10s Deadline: only the client's own 250ms
+                // request_timeout should be able to cut this short.
+                Deadline::from_request_ms(10_000),
+            )
+            .await
+            .expect_err("the client-level request_timeout must fire before the 3s response");
+        assert!(
+            matches!(err, CrwError::HttpError(_) | CrwError::Timeout(_)),
+            "got {err:?}"
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "took {:?}, the 250ms client timeout did not fire",
+            started.elapsed()
+        );
+    }
+
+    // ── Q. mid-loop 429 / challenge-header rescue ───────────────────────
+
+    fn spawn_429_origin() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                const BODY: &str = "rate limited";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 429 Too Many Requests\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                        BODY.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    fn spawn_cf_challenge_origin() -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                const BODY: &str = "are you human?";
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\ncf-mitigated: challenge\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{BODY}",
+                        BODY.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}/")
+    }
+
+    /// Minimal forward-proxy stub (portable, no unix-only socket options):
+    /// reads whatever the client sends and always answers 200 with a marker
+    /// body. Distinct from `spawn_stub_proxy` (which is `#[cfg(unix)]`-only)
+    /// so these mid-loop tests run on every platform.
+    fn spawn_ok_proxy(body: &'static str) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                use std::io::{Read, Write};
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                let _ = stream.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    /// End-to-end: an origin that answers 429 (its egress-IP rate limit) is
+    /// retried once through the fallback proxy and the PROXY's response wins.
+    /// This is the mid-loop arm (`should_arm_proxy`) exercised over a real
+    /// HTTP round trip, distinct from the `proxy_first` (latched) tests above.
+    ///
+    /// `has_static_proxy: true` here is a test-only trick to keep the
+    /// process-wide egress latch (`crate::egress::global()`) untouched: that
+    /// write hook is gated on `!has_static_proxy`, and it is a 10-minute-TTL
+    /// singleton keyed by host string ("127.0.0.1") that every other test in
+    /// this file also targets — a real write here would leak into them. The
+    /// field is read nowhere else in the retry state machine, so this does
+    /// not affect the behaviour under test.
+    #[tokio::test]
+    async fn ratelimit_429_arms_proxy_and_rescues_response() {
+        let origin = spawn_429_origin();
+        let proxy = spawn_ok_proxy("served via proxy after 429");
+        let fetcher = HttpFetcher {
+            client: reqwest::Client::new(),
+            relaxed_client: None,
+            has_static_proxy: true,
+            ratelimit_proxy_client: Some(
+                build_client("ua", Some(&proxy), std::time::Duration::from_secs(5), false).unwrap(),
+            ),
+            inject_stealth_headers: false,
+        };
+        let res = fetcher
+            .fetch(
+                &origin,
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(10_000),
+            )
+            .await
+            .expect("429 must be rescued through the armed proxy");
+        assert_eq!(res.status_code, 200);
+        assert!(
+            res.html.contains("served via proxy after 429"),
+            "got: {}",
+            res.html
+        );
+    }
+
+    #[tokio::test]
+    async fn challenge_header_arms_proxy_and_rescues_response() {
+        let origin = spawn_cf_challenge_origin();
+        let proxy = spawn_ok_proxy("clean page via proxy");
+        let fetcher = HttpFetcher {
+            client: reqwest::Client::new(),
+            relaxed_client: None,
+            has_static_proxy: true,
+            ratelimit_proxy_client: Some(
+                build_client("ua", Some(&proxy), std::time::Duration::from_secs(5), false).unwrap(),
+            ),
+            inject_stealth_headers: false,
+        };
+        let res = fetcher
+            .fetch(
+                &origin,
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(10_000),
+            )
+            .await
+            .expect("cf-mitigated challenge must be rescued through the armed proxy");
+        assert_eq!(res.status_code, 200);
+        assert!(
+            res.html.contains("clean page via proxy"),
+            "got: {}",
+            res.html
+        );
+        // The FINAL result is the proxy's clean response, which carries no
+        // cf-mitigated header, so no challenge warning should be stamped.
+        assert!(res.warning.is_none(), "got warning: {:?}", res.warning);
+    }
+
+    /// The 429 mid-loop arm deliberately has NO reserve (unlike `proxy_first`
+    /// and the challenge-header arm — see the `attempt_budget` comment: "the
+    /// 429 arm predates this change and its budget behaviour is deliberately
+    /// left byte-identical"). A hanging proxy after a 429 can therefore eat
+    /// the WHOLE deadline and starve the direct rescue entirely. This pins
+    /// that asymmetry: a short deadline plus a hanging proxy on this specific
+    /// arm produces a Timeout, not a rescued direct response.
+    #[tokio::test]
+    async fn ratelimit_429_arm_has_no_reserve_hanging_proxy_can_starve_direct() {
+        let origin = spawn_429_origin();
+        let p = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = p.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut held = Vec::new();
+            while let Ok((sock, _)) = p.accept().await {
+                held.push(sock); // hold it open, write nothing
+            }
+        });
+        let fetcher = HttpFetcher {
+            client: reqwest::Client::new(),
+            relaxed_client: None,
+            has_static_proxy: true,
+            ratelimit_proxy_client: Some(
+                build_client(
+                    "ua",
+                    Some(&format!("http://{paddr}")),
+                    std::time::Duration::from_secs(5),
+                    false,
+                )
+                .unwrap(),
+            ),
+            inject_stealth_headers: false,
+        };
+        let err = fetcher
+            .fetch(
+                &origin,
+                &HashMap::new(),
+                None,
+                Deadline::from_request_ms(300),
+            )
+            .await
+            .expect_err("a hanging proxy on the un-reserved 429 arm must exhaust the deadline");
+        assert!(matches!(err, CrwError::Timeout(_)), "got {err:?}");
     }
 }

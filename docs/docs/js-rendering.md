@@ -40,6 +40,11 @@ Override the rendering mode per request using `renderJs`:
 | `true` | Force CDP rendering |
 | `false` | HTTP only |
 
+:::note
+500 credits to start, up to 500 more from onboarding tasks, no card.
+<a href="https://fastcrw.com/register?ref=docs-js-rendering-inline" target="_blank" rel="noopener">Get your API key</a>
+:::
+
 ## Global default
 
 To force JS rendering for every request that doesn't specify `renderJs` explicitly, set `render_js_default` in your config:
@@ -79,10 +84,13 @@ When `mode = "auto"` and you have multiple renderers configured (e.g., LightPand
 | `chrome_proxy` | Hard-pin to residential-proxy Chrome tier — no fallback |
 | `playwright` | Hard-pin to Playwright — no fallback |
 | `camoufox` | Hard-pin to the opt-in Camoufox stealth tier (REST) — no fallback. Requires a build with `--features camoufox` and a configured `[renderer.camoufox]` endpoint |
+| `impersonated-http` | Hard-pin to the Chrome-impersonating HTTP tier (real Chrome TLS/JA3/HTTP2 fingerprint via wreq, no JS engine), no fallback. Requires a build with `--features impersonated` (`GET /v1/capabilities` lists it when present); a wall-shaped result surfaces as an error rather than a billed success, while ordinary non-wall answers (a 404, a PDF, a thin page) come back as results. See [TLS-fingerprint walls](/docs/tls-fingerprint-walls) for which site classes this helps with and how to tell a fingerprint wall from a JS gate or an IP-rate block |
 
 ### Pinned implies JS
 
-A non-`auto` `renderer` value implies `renderJs:true`. If you set `renderJs:false` explicitly, the request stays HTTP-only and the pin is silently ignored — `renderJs:false` always wins. This means the availability check is also skipped when `renderJs:false` is set, so combinations like `{"mode":"none","renderJs":false,"renderer":"chrome"}` are accepted.
+A non-`auto` browser `renderer` value implies `renderJs:true`. The one exception is `impersonated-http`: it never executes JS, so it implies nothing, and an explicit `renderJs:true` alongside it is rejected as contradictory.
+
+For browser pins, if you set `renderJs:false` explicitly, the request stays HTTP-only and the pin is silently ignored; `renderJs:false` always wins. This means the availability check is also skipped when `renderJs:false` is set with a browser pin, so combinations like `{"mode":"none","renderJs":false,"renderer":"chrome"}` are accepted. An `impersonated-http` pin is validated regardless of `renderJs`, because it selects a transport rather than a rendering mode.
 
 ### Errors and validation
 
@@ -234,7 +242,21 @@ configured endpoint stays out of the `auto` failover chain until you ask for it.
    # api_key = "..."             # sent as `Authorization: Bearer` — only needed
    #                             # if you front the sidecar with an auth proxy
    # include_in_auto = false     # default: stay OUT of the auto ladder
+   ```
+
+   The two camoufox budgets go in your existing `[renderer]` table (the one
+   that holds `mode`), not in `[renderer.camoufox]` and not in a second
+   `[renderer]` header. Under `[renderer.camoufox]` they are silently ignored
+   and the defaults stay in force.
+
+   ```toml
+   [renderer]
+   mode = "auto"
    # camoufox_timeout_ms = 60000 # per-request REST budget (default 60s)
+   # camoufox_challenge_wait_ms = 20000
+   #                             # ceiling for polling a tab while a Cloudflare-style
+   #                             # JS challenge clears itself (default 20s; 0 disables
+   #                             # the poll and reports the interstitial immediately)
    ```
 
 ### Three ways to use it
@@ -306,7 +328,7 @@ The included `docker-compose.yml` runs crw with a LightPanda sidecar:
 ```yaml
 services:
   crw:
-    image: ghcr.io/us/crw:latest
+    image: ghcr.io/fastcrw/crw:latest
     ports:
       - "3000:3000"
     environment:

@@ -81,7 +81,7 @@
   <link rel="preload" as="style" href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" onload="this.onload=null;this.rel='stylesheet'">
   <noscript><link href="https://fonts.googleapis.com/css2?family=DM+Sans:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"></noscript>
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/styles/github-dark.min.css" id="hljs-theme">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/highlight.js/11.11.1/highlight.min.js" integrity="sha512-EBLzUL8XLl+va/zAsmXwS7Z2B1F9HUHkZwyS/VKwh3S7T/U0nF4BaU29EP/ZSf6zgiIxYAnKLu6bJ8dqpmX5uw==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <link rel="stylesheet" href="/css/style.css">  <link rel="modulepreload" href="/js/app.js">
   <link rel="modulepreload" href="/js/search.js">
   <link rel="modulepreload" href="/site.config.js">
@@ -158,7 +158,7 @@ print(json.dumps(
     <p>The <code>crw</code> CLI projects directly to the title/url/snippet
       schema with <code>--json --fields</code> — no <code>jq</code> reshape
       needed:</p>
-<pre><code class="language-bash"># Install: brew install us/crw/crw  (or: cargo install crw-cli)
+<pre><code class="language-bash"># Install: brew install fastcrw/crw/crw  (or: cargo install crw-cli)
 crw search "renewable energy trends 2024" --json --fields title,url,snippet --limit 3
 
 # Available fields: title, url, description, snippet, position, score, category
@@ -189,9 +189,9 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
     <p>
       <code>pip install crw</code> ·
       <code>npx crw-mcp</code> ·
-      <code>brew install us/crw/crw</code> ·
+      <code>brew install fastcrw/crw/crw</code> ·
       <code>curl -fsSL https://fastcrw.com/install | sh</code> ·
-      <code>docker run -p 3000:3000 ghcr.io/us/crw:latest</code>
+      <code>docker run -p 3000:3000 ghcr.io/fastcrw/crw:latest</code>
     </p>
 
     <h2>Resources</h2>
@@ -202,8 +202,8 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
       <li><a href="https://www.npmjs.com/package/crw-mcp">MCP Server (npm)</a></li>
       <li><a href="https://pypi.org/project/crw/">Typed Python SDK</a></li>
       <li><a href="/agent-onboarding/SKILL.md">Agent Skills (SKILL.md)</a></li>
-      <li><a href="https://github.com/us/homebrew-crw">CLI (Homebrew tap)</a></li>
-      <li><a href="https://github.com/us/crw">GitHub</a></li>
+      <li><a href="https://github.com/fastcrw/homebrew-crw">CLI (Homebrew tap)</a></li>
+      <li><a href="https://github.com/fastcrw/crw">GitHub</a></li>
     </ul>
   </section>
   <style>
@@ -247,12 +247,12 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
         </button>
       </div>
       <div class="navbar-right">
-        <a href="https://github.com/us/crw" target="_blank" rel="noopener" class="navbar-github" id="navbar-github" aria-label="CRW on GitHub">
+        <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="navbar-github" id="navbar-github" aria-label="CRW on GitHub">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg>
-          <span>us/crw</span>
+          <span>fastcrw/crw</span>
         </a>
         <a href="https://fastcrw.com" target="_blank" rel="noopener" class="navbar-link">Status</a>
-        <a href="https://fastcrw.com/register" target="_blank" rel="noopener" class="navbar-signup">Sign Up</a>
+        <a href="https://fastcrw.com/register?ref=docs-migrate-from-firecrawl-nav" target="_blank" rel="noopener" class="navbar-signup">Sign Up</a>
         <button class="theme-toggle" id="theme-toggle" aria-label="Toggle theme">
           <svg class="icon-sun" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <circle cx="12" cy="12" r="5"></circle>
@@ -289,7 +289,7 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
 <h2 id="what-transfers-without-changes">What transfers without changes</h2>
 <p>The core request shape is intentionally compatible. These work against fastCRW with no modification when you point the client at the right base URL:</p>
 <ul>
-<li><code>/v1/scrape</code> — same body fields (<code>url</code>, <code>formats</code>, <code>onlyMainContent</code>, <code>waitFor</code>, etc.)</li>
+<li><code>/v1/scrape</code> — same body fields (<code>url</code>, <code>formats</code>, <code>onlyMainContent</code>, <code>waitFor</code>, <code>maxAge</code>, etc.)</li>
 <li><code>/v1/crawl</code> + <code>/v1/crawl/{id}</code> polling</li>
 <li><code>/v1/map</code></li>
 <li><code>/v1/search</code></li>
@@ -313,20 +313,35 @@ crw search "renewable energy trends 2024" --json --fields title,url,snippet --li
     &quot;url&quot;: &quot;https://news.ycombinator.com&quot;,
     &quot;formats&quot;: [&quot;markdown&quot;]
   }'</code></pre></div>
-    </div><p><strong>Self-hosted:</strong> if you run your own <code>crw-server</code>, replace <code>https://api.fastcrw.com</code> with your server&#39;s address (e.g. <code>http://crw:3000</code>). Authentication is optional on self-hosted; disable it with <code>[server] auth_required = false</code> in your <code>config.toml</code>.</p>
-<p>:::note{title=&quot;Keeping the Firecrawl SDK? Just repoint the API URL&quot;}
-You don&#39;t have to swap SDKs. fastCRW mirrors Firecrawl&#39;s v2 API under a dedicated <strong><code>/firecrawl/*</code></strong> namespace, so an existing Firecrawl client works once you point its base URL at fastCRW. How you set it differs by language because the two SDKs build request URLs differently:</p>
-<p><strong>TypeScript / JavaScript</strong> (<code>@mendable/firecrawl-js</code>) — include <code>/firecrawl</code> in <code>apiUrl</code>. The SDK concatenates the path, so requests land on <code>/firecrawl/v2/*</code>:</p>
+    </div><p><strong>Self-hosted:</strong> if you run your own <code>crw-server</code>, use your server&#39;s address (e.g. <code>http://crw:3000</code>) wherever this guide says <code>https://api.fastcrw.com</code>. Authentication is optional on self-hosted; disable it with <code>[server] auth_required = false</code> in your <code>config.toml</code>.</p>
+<p>:::note{title=&quot;Keeping the Firecrawl SDK? Change one line&quot;}
+You don&#39;t have to swap SDKs. Point your existing Firecrawl client at
+<strong><code>https://compat.fastcrw.com</code></strong> and it works. Same string in every language, no
+path suffix, nothing else to change:</p>
 <pre data-lang="typescript"><code class="language-typescript">const app = new FirecrawlApp({
   apiKey: process.env.CRW_API_KEY,
-  apiUrl: &quot;https://api.fastcrw.com/firecrawl&quot;,
+  apiUrl: &quot;https://compat.fastcrw.com&quot;,
 });</code></pre>
-<p><strong>Python</strong> (<code>firecrawl-py</code>) — use the <strong>bare host</strong>, no <code>/firecrawl</code>. The Python SDK resolves endpoint paths against the host root (via <code>urljoin</code>), so a <code>/firecrawl</code> suffix is silently dropped; you land on the equivalent root <code>/v2/*</code> surface, which is the same engine:</p>
 <pre data-lang="python"><code class="language-python">app = FirecrawlApp(
     api_key=os.environ[&quot;CRW_API_KEY&quot;],
-    api_url=&quot;https://api.fastcrw.com&quot;,  # resolves to /v2/* — the same compat surface
+    api_url=&quot;https://compat.fastcrw.com&quot;,
 )</code></pre>
-<p>Both reach the same Firecrawl-compatible engine. The <strong>v2 SDK is the supported drop-in</strong>; the legacy v1 SDK is compatible only for <code>scrape</code>.
+<p>That host exists because the SDKs disagree about base paths. <code>firecrawl-py</code>&#39;s v2
+client resolves each endpoint against the base <em>origin</em> and drops any path you
+put there, while the JS client and <code>firecrawl-py</code>&#39;s v1 client keep it. A hostname
+is the one form all of them honour.</p>
+<p>The <strong>v2 SDK is the supported drop-in</strong>; the legacy v1 SDK is compatible only for
+<code>scrape</code>.</p>
+<p><strong>Self-hosting?</strong> Ignore all of this and use your own address
+(<code>http://crw:3000</code>). Your engine serves every surface at the root already.
+:::</p>
+<p>:::warning{title=&quot;Scheduled change: the root /v2 alias&quot;}
+<code>https://api.fastcrw.com/v2/*</code> still answers and is what earlier versions of this
+guide told Python users to use. It is scheduled to close in <strong>October 2026</strong>, so
+that <code>api.fastcrw.com</code> serves only our native <code>/v1</code> API.</p>
+<p>If you are on it, move your base URL to <code>https://compat.fastcrw.com</code>. Nothing else
+changes: same shapes, same keys, same credits. Self-hosted deployments are not
+affected.
 :::</p>
 <hr>
 <h2 id="step-2-swap-the-sdk-package">Step 2 — Swap the SDK package</h2>
@@ -480,7 +495,7 @@ const result = await client.scrape(&quot;https://example.com/product&quot;, {
 console.log(result.json);</code></pre></div>
     </div><hr>
 <h2 id="behavioral-differences-to-validate">Behavioral differences to validate</h2>
-<p>The following table lists the gaps documented in <a href="../../COMPATIBILITY-firecrawl.md">COMPATIBILITY-firecrawl.md</a>. Validate each that applies to your workload <strong>before</strong> switching production traffic.</p>
+<p>The following table lists the gaps documented in <a href="https://github.com/fastcrw/crw/blob/main/COMPATIBILITY-firecrawl.md">the capability matrix</a>. Validate each that applies to your workload <strong>before</strong> switching production traffic.</p>
 <table>
 <thead>
 <tr>
@@ -547,7 +562,7 @@ console.log(result.json);</code></pre></div>
 <tr>
 <td><strong>MCP tool names</strong></td>
 <td><code>firecrawl_scrape</code>, <code>firecrawl_crawl</code>, …</td>
-<td><code>crw_scrape</code>, <code>crw_crawl</code>, <code>crw_check_crawl_status</code>, <code>crw_map</code>, <code>crw_extract</code>, <code>crw_check_extract_status</code>, <code>crw_search</code>, <code>crw_parse_file</code></td>
+<td><code>crw_scrape</code>, <code>crw_crawl</code>, <code>crw_check_crawl_status</code>, <code>crw_map</code>, <code>crw_extract</code>, <code>crw_check_extract_status</code>, <code>crw_cancel_extract</code>, <code>crw_search</code>, <code>crw_parse_file</code></td>
 <td>Update any MCP client tool-name references.</td>
 </tr>
 </tbody></table>
@@ -616,7 +631,7 @@ print(&quot;All checks passed — safe to promote to production.&quot;)</code></
 <li>Fire-engine proprietary anti-bot layer</li>
 </ul>
 <p>Bring-your-own-proxy IS supported on a self-hosted instance: set a pool in <code>[proxy]</code>, or pass <code>proxy</code> on the scrape body. See <a href="/docs/proxies">Proxies</a>.</p>
-<p>For any capability not in the matrix above, check <a href="../../COMPATIBILITY-firecrawl.md"><code>COMPATIBILITY-firecrawl.md</code></a> which is the authoritative reference.</p>
+<p>For any capability not in the matrix above, check <a href="https://github.com/fastcrw/crw/blob/main/COMPATIBILITY-firecrawl.md">the capability matrix</a> which is the authoritative reference.</p>
 </article>
     </main>
 
@@ -632,8 +647,8 @@ print(&quot;All checks passed — safe to promote to production.&quot;)</code></
         </div>
         <div class="toc-cta-title">Ready to scrape?</div>
         <div class="toc-cta-desc">Sign up and get 1000 free credits instantly. No credit card required.</div>
-        <a href="https://fastcrw.com/register" target="_blank" rel="noopener" class="toc-cta-btn primary">Get started, 1000 free credits</a>
-        <a href="https://github.com/us/crw" target="_blank" rel="noopener" class="toc-cta-btn outline">View on GitHub</a>
+        <a href="https://fastcrw.com/register?ref=docs-migrate-from-firecrawl-cta" target="_blank" rel="noopener" class="toc-cta-btn primary">Get started, 1000 free credits</a>
+        <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="toc-cta-btn outline">View on GitHub</a>
       </div>
     </aside>
   </div>
@@ -648,7 +663,7 @@ print(&quot;All checks passed — safe to promote to production.&quot;)</code></
             <span>CRW</span>
           </div>
           <div class="footer-tagline">The base layer for agentic web intelligence.</div>
-          <div class="footer-socials"><a href="https://github.com/us/crw" target="_blank" rel="noopener" class="footer-social" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg></a></div>
+          <div class="footer-socials"><a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener" class="footer-social" aria-label="GitHub"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 0C5.37 0 0 5.37 0 12c0 5.31 3.435 9.795 8.205 11.385.6.105.825-.255.825-.57 0-.285-.015-1.23-.015-2.235-3.015.555-3.795-.735-4.035-1.41-.135-.345-.72-1.41-1.23-1.695-.42-.225-1.02-.78-.015-.795.945-.015 1.62.87 1.845 1.23 1.08 1.815 2.805 1.305 3.495.99.105-.78.42-1.305.765-1.605-2.67-.3-5.46-1.335-5.46-5.925 0-1.305.465-2.385 1.23-3.225-.12-.3-.54-1.53.12-3.18 0 0 1.005-.315 3.3 1.23.96-.27 1.98-.405 3-.405s2.04.135 3 .405c2.295-1.56 3.3-1.23 3.3-1.23.66 1.65.24 2.88.12 3.18.765.84 1.23 1.905 1.23 3.225 0 4.605-2.805 5.625-5.475 5.925.435.375.81 1.095.81 2.22 0 1.605-.015 2.895-.015 3.3 0 .315.225.69.825.57A12.02 12.02 0 0024 12c0-6.63-5.37-12-12-12z"/></svg></a></div>
         </div>
         <div class="footer-col">
           <div class="footer-col-title">Product</div>
@@ -662,15 +677,15 @@ print(&quot;All checks passed — safe to promote to production.&quot;)</code></
         <div class="footer-col">
           <div class="footer-col-title">Community</div>
           <div class="footer-col-links">
-            <a href="https://github.com/us/crw" target="_blank" rel="noopener">GitHub</a>
-            <a href="https://github.com/us/crw/issues" target="_blank" rel="noopener">Issues</a>
+            <a href="https://github.com/fastcrw/crw" target="_blank" rel="noopener">GitHub</a>
+            <a href="https://github.com/fastcrw/crw/issues" target="_blank" rel="noopener">Issues</a>
             <a href="https://discord.gg/KNQBfFVc9J" target="_blank" rel="noopener">Discord</a>
           </div>
         </div>
         <div class="footer-col">
           <div class="footer-col-title">Legal</div>
           <div class="footer-col-links">
-            <a href="https://github.com/us/crw/blob/main/LICENSE" target="_blank" rel="noopener">License (AGPL-3.0)</a>
+            <a href="https://github.com/fastcrw/crw/blob/main/LICENSE" target="_blank" rel="noopener">License (AGPL-3.0)</a>
           </div>
         </div>
       </div>
