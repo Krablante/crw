@@ -91,7 +91,7 @@ services:
   # /v1/search. To debug directly, add `ports: ["127.0.0.1:8888:8080"]` in
   # docker-compose.override.yml.
   searxng:
-    image: searxng/searxng:2026.10.11-ad46ebd7d@sha256:ddd642cae6eac75412938fd846ddbf440a2df029cfeae8a562b8b205f4e35e25
+    image: searxng/searxng:2026.12.26-34c191342@sha256:65fbc80818551d6709ec3e231a4c33fa10fa51102be750fae1cffa0f5d29103b
     restart: unless-stopped
     # Hardening: SearXNG handles arbitrary user queries and proxies third-party
     # engines, so it has the largest abuse surface in this stack. We strip
@@ -137,7 +137,7 @@ services:
   # `mem_limit` keeps a runaway tab from dragging Chrome and the host into
   # swap on small VPS instances.
   lightpanda:
-    image: lightpanda/browser:1.0.0@sha256:5b84708cb3d9bef841aba4a4cd299f4de0609ac1bd7d4c6fbfcbf168d56b685e
+    image: lightpanda/browser:1.0.11@sha256:a289d34334a95307e8143d3925cd1d5fe80c55321d0daac00dafba535147bb8d
     # LightPanda sends usage telemetry to a third-party endpoint by default.
     # Disable it so the default stack makes no unexpected outbound connections —
     # important for air-gapped / compliance deployments. The release and digest
